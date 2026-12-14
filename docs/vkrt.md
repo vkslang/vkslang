@@ -16,7 +16,7 @@ It is **not** a graphics engine — there are no swapchains, render passes, desc
 | Type / Function | Header | What it is & why you use it |
 | :--- | :--- | :--- |
 | `ComputeDevice`, `DeviceKind` | [device.hpp](../include/vkrt/device.hpp) | Your GPU handle (`create()`, `kind()` = `Discrete` / `Integrated` / `Cpu`). Allocates memory, launches shaders, and runs copies. |
-| `Buffer<T>`, `RawBuffer` | [buffer.hpp](../include/vkrt/buffer.hpp) | Owns GPU VRAM (`alloc_device<T>`) or fast-transfer CPU RAM (`alloc_host<T>`). `.slice()` uses elements on `Buffer<T>` and bytes on `RawBuffer`. |
+| `Buffer<T>`, `RawBuffer` | [buffer.hpp](../include/vkrt/buffer.hpp) | Owns GPU VRAM (`alloc<T>`) or fast-transfer CPU RAM (`alloc_host<T>`). `.slice()` uses elements on `Buffer<T>` and bytes on `RawBuffer`. |
 | `BufferSlice` | [buffer.hpp](../include/vkrt/buffer.hpp) | Lightweight byte-level view of part of a buffer (`.slice(byte_off, byte_len)`). Passed to `copy()`, `fill()`, and `launch_indirect()`. |
 | `DevicePtr<T>` | [buffer.hpp](../include/vkrt/buffer.hpp) | Type-safe 64-bit GPU pointer for shader structs (catches wrong element types or raw integers at compile time). |
 | `DeviceView<T, Rank>` | [buffer.hpp](../include/vkrt/buffer.hpp) | GPU pointer + N-D `shape[Rank]` (default `Rank = 1`) matching Slang's `DeviceView<T, Rank>` struct byte-for-byte. |
@@ -24,7 +24,7 @@ It is **not** a graphics engine — there are no swapchains, render passes, desc
 | `ArenaLayout`, `SlabLayout` | [arena.hpp](../include/vkrt/arena.hpp), [slang_abi.hpp](../include/vkrt/slang_abi.hpp) | Pre-computes aligned offsets inside a `ScratchArena` (256 B) or raw workspace slab (64 B) so multiple arrays pack cleanly. |
 | `Batch`, `ScopedBatch` | [device.hpp](../include/vkrt/device.hpp) | Bundles multiple launches, copies, and fills into one GPU submission. `ScopedBatch` also resets temporary arena memory at `}`. |
 | `TransferCopy` | [device.hpp](../include/vkrt/device.hpp) | `{src, dst}` pair of `BufferSlice`s passed to `copy()` or `transfer_async()`. |
-| `Grid`, `DispatchOpts` | [kernel.hpp](../include/vkrt/kernel.hpp) | Launch thread-group counts `(x, y, z)` (`kMyKernel.grid_linear_2d(count)`) and optional barrier/profiler flags. |
+| `Grid`, `DispatchOpts` | [kernel.hpp](../include/vkrt/kernel.hpp) | Launch thread-group counts `(x, y, z)` (`kMyKernel.workgroups(count)`) and optional barrier/profiler flags. |
 | `Kernel`, `KernelSpec` | [kernel.hpp](../include/vkrt/kernel.hpp) | Auto-generated object (`kMyKernel`) holding the compiled shader, thread-group size, and typed `launch()` (also emits `<Kernel>Args`). |
 | `vkrt::slang` PODs & pointer aliases | [slang_abi.hpp](../include/vkrt/slang_abi.hpp) | `Float2`–`Float4`, `Uint2`–`Uint4`, `Int2`–`Int4`, and `FloatPtr`–`Uvec4Ptr` matching Slang scalar layout. |
 
@@ -49,7 +49,7 @@ At build time, `spv_header_gen` creates `<build>/generated_shaders/<lib>/<kernel
 
 vkrt::ComputeDevice dev = vkrt::ComputeDevice::create();
 if (dev.kind() == vkrt::DeviceKind::Discrete) { /* dedicated GPU */ }
-const vkrt::Grid grid = kDemoAxpby.grid_linear_2d(count);
+const vkrt::Grid grid = kDemoAxpby.workgroups(count);
 (void)vkrt::eval(dev, [&](vkrt::HostIO& io) noexcept {
     kDemoAxpby.launch(dev, grid, vkrt::DispatchOpts{.barrier_after = true},
                       {.a = io.in(a), .b = io.in(b), .alpha_beta = {2.5f, -0.75f}}, {.dst = io.out(out)});
@@ -61,8 +61,8 @@ const vkrt::Grid grid = kDemoAxpby.grid_linear_2d(count);
 `Buffer<T>` and `RawBuffer` own memory; `BufferSlice` selects sub-ranges (bytes on `RawBuffer`/`BufferSlice`, elements on `Buffer<T>`/`ArenaView<T>`). `DevicePtr<T>`, `DeviceView<T, Rank>`, and `vkrt::slang` PODs go into shader structs, while `HostView<T, Rank>` wraps CPU arrays:
 
 ```cpp
-vkrt::Buffer<float> buf = dev.alloc_device<float>(rows * cols);
-vkrt::RawBuffer raw = dev.alloc_raw_device(1024);            // Untyped byte buffer
+vkrt::Buffer<float> buf = dev.alloc<float>(rows * cols);     // Or dev.alloc<float>(n, 0.0f) to zero-fill
+vkrt::RawBuffer raw = dev.alloc_raw(1024);                   // Untyped byte buffer
 
 vkrt::BufferSlice part   = buf.slice(offset, count).slice(0, count * sizeof(float));
 vkrt::DevicePtr<float> p = buf;                              // Typed 64-bit GPU pointer
@@ -92,7 +92,7 @@ Use this when you want temporary GPU memory for one step and it is fine to wait 
 Use this when temporary data must survive across multiple `Batch` submissions, or when you want a custom-sized arena instead of the 16 MiB default. Keeping `ArenaScope` outside `Batch` lets you submit work without wiping `tmp` yet.
 
 ```cpp
-vkrt::ScratchArena arena = dev.create_arena(32ULL << 20); // Your own 32 MiB scratch slab
+vkrt::ScratchArena arena = dev.alloc_arena(32ULL << 20); // Your own 32 MiB scratch slab
 {
     vkrt::ArenaScope scope = arena.scope();               // Memory stays valid until this `}`
     vkrt::ArenaView<float> tmp = scope.alloc<float>(count);
@@ -111,7 +111,7 @@ vkrt::ScratchArena arena = dev.create_arena(32ULL << 20); // Your own 32 MiB scr
 Use this when the CPU should keep working (preparing the next step or streaming data) while the GPU computes. You must keep `ArenaScope` alive until `dev.wait_compute(step)` finishes — otherwise the arena would reset while the GPU is still reading `tmp`.
 
 ```cpp
-vkrt::ScratchArena& arena = dev.default_arena(); // Or your own dev.create_arena(...)
+vkrt::ScratchArena& arena = dev.default_arena(); // Or your own dev.alloc_arena(...)
 {
     vkrt::ArenaScope scope = arena.scope();
     vkrt::ArenaView<float> tmp = scope.alloc<float>(count);
@@ -144,7 +144,7 @@ auto mat_a = sl.tensor<float>(rows, cols); // DeviceView<float, 2> inside `raw`
 Use `launch_indirect` when another kernel wrote `[x, y, z]` into VRAM, and `alloc_host<T>` + `transfer_async` to copy `TransferCopy` pairs over PCIe in the background (timeline steps must strictly increase):
 
 ```cpp
-vkrt::Buffer<std::uint32_t> indirect_grid = dev.alloc_device<std::uint32_t>(3, /*indirect=*/true);
+vkrt::Buffer<std::uint32_t> indirect_grid = dev.alloc<std::uint32_t>(3);
 kMyKernel.launch_indirect(dev, indirect_grid, {.src = buf}, {.dst = buf});
 
 vkrt::Buffer<float> pinned = dev.alloc_host<float>(count);

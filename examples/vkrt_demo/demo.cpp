@@ -66,7 +66,7 @@ int main() {
     }
 
     // Compute how many 256-thread workgroups are needed to cover `kCount` items.
-    const vkrt::Grid grid = kDemoAxpby.grid_linear_2d(kCount);
+    const vkrt::Grid grid = kDemoAxpby.workgroups(kCount);
 
     // -------------------------------------------------------------------------
     // Way 1 (Easy): Auto-stage CPU data with `vkrt::eval`
@@ -93,9 +93,9 @@ int main() {
     // Way 2 (Fast): Persistent GPU buffers + ScratchArena + Batch
     // -------------------------------------------------------------------------
     // Keep data in VRAM across many dispatches to avoid repeated PCIe copies.
-    vkrt::Buffer<float> gpu_a   = dev.alloc_device<float>(kCount);
-    vkrt::Buffer<float> gpu_b   = dev.alloc_device<float>(kCount);
-    vkrt::Buffer<float> gpu_out = dev.alloc_device<float>(kCount);
+    vkrt::Buffer<float> gpu_a   = dev.alloc<float>(kCount);
+    vkrt::Buffer<float> gpu_b   = dev.alloc<float>(kCount);
+    vkrt::Buffer<float> gpu_out = dev.alloc<float>(kCount);
 
     if (!gpu_a.upload(a) || !gpu_b.upload(b)) {
         std::fprintf(stderr, "Upload to GPU failed.\n");

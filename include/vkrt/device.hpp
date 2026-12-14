@@ -117,8 +117,8 @@ public:
     [[nodiscard]] std::size_t free_vram() const noexcept;
     [[nodiscard]] std::size_t free_host_ram() const noexcept;
 
-    // Allocates raw device-local GPU memory with a 64-bit BDA (and optional indirect dispatch usage).
-    [[nodiscard]] RawBuffer alloc_raw_device(std::size_t byte_len, bool indirect = false) noexcept;
+    // Allocates raw device-local GPU memory with a 64-bit BDA (supports indirect dispatch).
+    [[nodiscard]] RawBuffer alloc_raw(std::size_t byte_len) noexcept;
 
     // Allocates raw host-visible pinned RAM with a 64-bit BDA (avoiding VRAM on discrete GPUs).
     [[nodiscard]] RawBuffer alloc_raw_host(std::size_t byte_len) noexcept;
@@ -126,8 +126,18 @@ public:
     // Allocates a typed device-local GPU buffer of count elements.
     template <typename T>
         requires std::is_trivially_copyable_v<T>
-    [[nodiscard]] Buffer<T> alloc_device(std::size_t count, bool indirect = false) noexcept {
-        return Buffer<T>{alloc_raw_device(count * sizeof(T), indirect)};
+    [[nodiscard]] Buffer<T> alloc(std::size_t count) noexcept {
+        return Buffer<T>{alloc_raw(count * sizeof(T))};
+    }
+
+    // Allocates a typed device-local GPU buffer of count 4-byte elements and fills them with init.
+    template <typename T>
+        requires (std::is_trivially_copyable_v<T> && sizeof(T) == 4u)
+    [[nodiscard]] Buffer<T> alloc(std::size_t count, std::type_identity_t<T> init,
+                                  bool barrier_after = true) noexcept {
+        Buffer<T> buf = alloc<T>(count);
+        if (!buf.empty()) fill(buf.slice(), std::bit_cast<std::uint32_t>(init), barrier_after);
+        return buf;
     }
 
     // Allocates a typed host-visible pinned GPU buffer of count elements.
@@ -138,8 +148,8 @@ public:
     }
 
     // Allocates a linear ScratchArena of byte_len bytes in device-local VRAM.
-    [[nodiscard]] ScratchArena create_arena(std::size_t byte_len, bool indirect = false) noexcept {
-        return ScratchArena{alloc_raw_device(byte_len, indirect)};
+    [[nodiscard]] ScratchArena alloc_arena(std::size_t byte_len) noexcept {
+        return ScratchArena{alloc_raw(byte_len)};
     }
 
     // Returns the device's lazy default ScratchArena (allocates/grows to at least min_bytes when idle).

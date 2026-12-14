@@ -154,7 +154,7 @@ std::uint32_t StreamCache::add_slab_slots(std::uint32_t count, std::size_t slot_
 
     while (remaining > 0u) {
         const auto take = static_cast<std::uint32_t>(std::min<std::size_t>(remaining, per_slab));
-        vkrt::RawBuffer slab = _dev->alloc_raw_device(static_cast<std::size_t>(take) * slot_bytes);
+        vkrt::RawBuffer slab = _dev->alloc_raw(static_cast<std::size_t>(take) * slot_bytes);
         if (slab.empty()) {
             if (cls != SlotClass::General || _general_slot_count >= min_total_general) break;
             return added;

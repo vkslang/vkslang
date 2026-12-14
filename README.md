@@ -36,7 +36,7 @@ void demo_axpby(uint3 group_id : SV_GroupID, uint local_id : SV_GroupIndex,
 #include "demo_axpby.hpp" // Generated from demo.slang (DemoAxpbyArgs, kDemoAxpby, ...)
 
 vkrt::ComputeDevice dev = vkrt::ComputeDevice::create();
-const vkrt::Grid grid = kDemoAxpby.grid_linear_2d(count); // Enough thread groups for `count` items
+const vkrt::Grid grid = kDemoAxpby.workgroups(count); // Enough thread groups for `count` items
 
 vkrt::eval(dev, [&](vkrt::HostIO& io) noexcept {
     // io.in() uploads CPU data; io.out() reserves GPU output and downloads it when done.
@@ -49,9 +49,9 @@ vkrt::eval(dev, [&](vkrt::HostIO& io) noexcept {
 **2. Fast Mode (`vkrt::Buffer<T>` + `vkrt::ScopedBatch`):** keep data on the GPU across many runs and reuse instant scratch memory ([full demo](examples/vkrt_demo/demo.cpp)):
 
 ```cpp
-vkrt::Buffer<float> gpu_a = dev.alloc_device<float>(count);
-vkrt::Buffer<float> gpu_b = dev.alloc_device<float>(count);
-vkrt::Buffer<float> gpu_out = dev.alloc_device<float>(count);
+vkrt::Buffer<float> gpu_a = dev.alloc<float>(count);
+vkrt::Buffer<float> gpu_b = dev.alloc<float>(count);
+vkrt::Buffer<float> gpu_out = dev.alloc<float>(count);
 (void)gpu_a.upload(a);
 (void)gpu_b.upload(b);
 

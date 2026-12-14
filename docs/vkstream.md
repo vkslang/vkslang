@@ -68,8 +68,8 @@ When a tensor is bigger than VRAM, process one chunk of outer slices at a time (
 vkrt::HostView<const float, 3> in_3d{host_in.data(), total_slices, rows, cols};
 vkrt::HostView<float, 3>       out_3d{host_out.data(), total_slices, rows, cols};
 const std::uint32_t chunk = vkstream::chunk_size(in_3d, vram_budget); // Slices per chunk
-vkrt::Buffer<float> gpu_in  = dev.alloc_device<float>(std::size_t{chunk} * in_3d.slice_elems());
-vkrt::Buffer<float> gpu_out = dev.alloc_device<float>(std::size_t{chunk} * out_3d.slice_elems());
+vkrt::Buffer<float> gpu_in  = dev.alloc<float>(std::size_t{chunk} * in_3d.slice_elems());
+vkrt::Buffer<float> gpu_out = dev.alloc<float>(std::size_t{chunk} * out_3d.slice_elems());
 
 (void)vkstream::stream_in(in_3d, chunk, gpu_in,
                           [&](std::uint32_t /*beg*/, std::uint32_t num_slices) noexcept { /* accumulate */ });
@@ -110,9 +110,9 @@ for (std::uint32_t i = 0; i < vkrt::ComputeDevice::device_count(); ++i) {
 
 (void)vkstream::for_chunks(gpus, total_slices, chunk,
                            [&](GpuSlot& gpu, std::uint32_t beg, std::uint32_t len) noexcept {
-    (void)gpu.in.upload(in_3d.slices(beg, len));
-    const vkrt::Grid grid = kMyKernel.grid_linear_2d(len * in_3d.slice_elems());
+    (void)gpu.in.upload(in_3d.slice(beg, len).as_span());
+    const vkrt::Grid grid = kMyKernel.workgroups(len * in_3d.slice_elems());
     kMyKernel.launch(gpu.dev, grid, {.src = gpu.in}, {.dst = gpu.out});
-    return gpu.out.download(out_3d.slices(beg, len));
+    return gpu.out.download(out_3d.slice(beg, len).as_span());
 });
 ```

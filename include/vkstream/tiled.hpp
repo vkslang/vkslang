@@ -69,7 +69,7 @@ template <typename TIn, std::size_t Rank, typename ComputeFn>
     bool ok = true;
     for_chunks(host_in.outer(), chunk, [&](std::uint32_t beg, std::uint32_t len) noexcept {
         if (!ok) return;
-        ok = in_gpu.upload(host_in.slices(beg, len)) && detail::invoke_chunk(compute, beg, len);
+        ok = in_gpu.upload(host_in.slice(beg, len).as_span()) && detail::invoke_chunk(compute, beg, len);
     });
     return ok;
 }
@@ -84,7 +84,7 @@ template <typename TOut, std::size_t Rank, typename ComputeFn>
     bool ok = true;
     for_chunks(host_out.outer(), chunk, [&](std::uint32_t beg, std::uint32_t len) noexcept {
         if (!ok) return;
-        ok = detail::invoke_chunk(compute, beg, len) && out_gpu.download(host_out.slices(beg, len));
+        ok = detail::invoke_chunk(compute, beg, len) && out_gpu.download(host_out.slice(beg, len).as_span());
     });
     return ok;
 }
@@ -100,7 +100,7 @@ template <typename TIn, std::size_t RankIn, typename TOut, std::size_t RankOut, 
     if (host_in.empty()) return true;
     assert(host_in.outer() == host_out.outer() && "stream_inout outer dimension mismatch");
     return stream_in(host_in, chunk, in_gpu, [&](std::uint32_t beg, std::uint32_t len) noexcept {
-        return detail::invoke_chunk(compute, beg, len) && out_gpu.download(host_out.slices(beg, len));
+        return detail::invoke_chunk(compute, beg, len) && out_gpu.download(host_out.slice(beg, len).as_span());
     });
 }
 
@@ -123,7 +123,7 @@ template <typename T>
            tile.col_beg <= host.cols() && tile.cols <= host.cols() - tile.col_beg && "upload_tile out of bounds");
     if (tile.rows == 0u || tile.cols == 0u) return true;
     if (tile.col_beg == 0u && tile.cols == host.cols()) {
-        return gpu.upload(host.slices(tile.row_beg, tile.rows));
+        return gpu.upload(host.slice(tile.row_beg, tile.rows).as_span());
     }
     const std::size_t elems = static_cast<std::size_t>(tile.rows) * tile.cols;
     if (scratch.size() < elems) scratch.resize(elems);
@@ -146,7 +146,7 @@ template <typename T>
            tile.col_beg <= host.cols() && tile.cols <= host.cols() - tile.col_beg && "download_tile out of bounds");
     if (tile.rows == 0u || tile.cols == 0u) return true;
     if (tile.col_beg == 0u && tile.cols == host.cols()) {
-        return gpu.download(host.slices(tile.row_beg, tile.rows));
+        return gpu.download(host.slice(tile.row_beg, tile.rows).as_span());
     }
     const std::size_t elems = static_cast<std::size_t>(tile.rows) * tile.cols;
     if (scratch.size() < elems) scratch.resize(elems);

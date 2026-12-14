@@ -722,15 +722,15 @@ std::size_t ComputeDevice::free_host_ram() const noexcept {
     return _impl ? _impl->free_host_bytes : 0u;
 }
 
-// Allocates raw device-local GPU memory with a 64-bit BDA (and optional indirect dispatch usage).
-RawBuffer ComputeDevice::alloc_raw_device(std::size_t byte_len, bool indirect) noexcept {
+// Allocates raw device-local GPU memory with a 64-bit BDA (supports indirect dispatch).
+RawBuffer ComputeDevice::alloc_raw(std::size_t byte_len) noexcept {
     if (!_impl || byte_len == 0) return {};
     auto raw = std::make_unique<BufferImpl>();
     std::uint64_t bda = 0;
-    vk::BufferUsageFlags usage = vk::BufferUsageFlagBits::eStorageBuffer |
-                                 vk::BufferUsageFlagBits::eTransferDst |
-                                 vk::BufferUsageFlagBits::eTransferSrc;
-    if (indirect) usage |= vk::BufferUsageFlagBits::eIndirectBuffer;
+    const vk::BufferUsageFlags usage = vk::BufferUsageFlagBits::eStorageBuffer |
+                                       vk::BufferUsageFlagBits::eTransferDst |
+                                       vk::BufferUsageFlagBits::eTransferSrc |
+                                       vk::BufferUsageFlagBits::eIndirectBuffer;
     const vk::MemoryPropertyFlags pref = (!_impl->is_discrete())
         ? (vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent)
         : vk::MemoryPropertyFlags{};
@@ -853,7 +853,7 @@ ScratchArena& ComputeDevice::default_arena(std::size_t min_bytes) noexcept {
         if (!_impl->default_arena.empty() && (_impl->recording_batch || _impl->compute_in_flight)) {
             flush_batch();
         }
-        ScratchArena fresh = create_arena(req);
+        ScratchArena fresh = alloc_arena(req);
         if (!fresh.empty()) _impl->default_arena = std::move(fresh);
     }
     return _impl->default_arena;

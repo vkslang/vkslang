@@ -34,13 +34,8 @@ struct Grid {
     std::uint32_t y = 1u;
     std::uint32_t z = 1u;
 
-    // Computes a 1D grid covering count elements with block_size threads per workgroup.
-    [[nodiscard]] static constexpr Grid linear(std::uint32_t count, std::uint32_t block_size) noexcept {
-        return {(count + block_size - 1u) / block_size, 1u, 1u};
-    }
-
-    // Computes a 2D grid covering count elements without exceeding Vulkan's 65535 X-dimension limit.
-    [[nodiscard]] static constexpr Grid linear_2d(std::uint32_t count, std::uint32_t block_size) noexcept {
+    // Computes workgroup counts covering count elements (wraps X onto Y above Vulkan's 65535 X limit).
+    [[nodiscard]] static constexpr Grid workgroups(std::uint32_t count, std::uint32_t block_size) noexcept {
         constexpr std::uint32_t kMaxGridX = 65535u;
         const std::uint32_t total_wg = (count + block_size - 1u) / block_size;
         return {std::min(total_wg, kMaxGridX), (total_wg + kMaxGridX - 1u) / kMaxGridX, 1u};
@@ -174,11 +169,8 @@ struct KernelSpec {
         return self;
     }
 
-    // Computes a 1D workgroup grid covering count threads using this kernel's [numthreads(X, 1, 1)].
-    [[nodiscard]] constexpr Grid grid_1d(std::uint32_t count) const noexcept { return Grid::linear(count, workgroup.x); }
-
-    // Computes a 2D-wrapped linear grid covering count threads using this kernel's [numthreads(X, 1, 1)].
-    [[nodiscard]] constexpr Grid grid_linear_2d(std::uint32_t count) const noexcept { return Grid::linear_2d(count, workgroup.x); }
+    // Computes workgroup counts covering count threads using this kernel's [numthreads(X, 1, 1)].
+    [[nodiscard]] constexpr Grid workgroups(std::uint32_t count) const noexcept { return Grid::workgroups(count, workgroup.x); }
 
     // Dispatches this compute kernel directly on grid (or indirectly from indirect_slice).
     void launch(ComputeDevice& dev, Grid grid, const Blocks&... blocks) const noexcept;

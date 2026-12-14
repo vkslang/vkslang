@@ -39,7 +39,7 @@ int main() {
         constexpr std::size_t kBlobBytes = 32ULL << 20; // 32 MiB
 
         std::vector<std::byte> host_data(kBlobBytes, std::byte{42});
-        vkrt::RawBuffer gpu_dst = dev.alloc_raw_device(kBlobBytes);
+        vkrt::RawBuffer gpu_dst = dev.alloc_raw(kBlobBytes);
         vkstream::DmaPipe pipe{dev};
 
         // Compute how many timeline steps this transfer needs (here: 2 chunks).
@@ -128,8 +128,8 @@ int main() {
         const std::uint32_t chunk = vkstream::chunk_size(in_3d, kTinyVramBudget);
 
         // Allocate small GPU buffers for one chunk and reuse them for all 16 slices.
-        vkrt::Buffer<float> gpu_in  = dev.alloc_device<float>(std::size_t{chunk} * in_3d.slice_elems());
-        vkrt::Buffer<float> gpu_out = dev.alloc_device<float>(std::size_t{chunk} * out_3d.slice_elems());
+        vkrt::Buffer<float> gpu_in  = dev.alloc<float>(std::size_t{chunk} * in_3d.slice_elems());
+        vkrt::Buffer<float> gpu_out = dev.alloc<float>(std::size_t{chunk} * out_3d.slice_elems());
 
         const bool ok = vkstream::stream_inout(
             in_3d, out_3d, chunk, gpu_in, gpu_out,
