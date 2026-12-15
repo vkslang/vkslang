@@ -41,26 +41,19 @@ public:
 
     [[nodiscard]] std::size_t chunk_bytes() const noexcept { return _chunk_bytes; }
 
-    // Returns how many timeline steps stream_async() will signal for byte_len into dst.
-    [[nodiscard]] std::uint64_t required_steps(std::size_t byte_len, vkrt::BufferSlice dst) const noexcept;
-
     // Streams arbitrary host bytes into dst via Ping/Pong pinned staging or direct UMA memcpy.
-    [[nodiscard]] bool stream_async(std::span<const std::byte> host_src,
-                                    vkrt::BufferSlice dst,
-                                    std::uint64_t first_step,
-                                    std::uint64_t final_step,
-                                    std::uint64_t wait_compute_step = 0u) noexcept;
+    [[nodiscard]] vkrt::Ticket stream_async(std::span<const std::byte> host_src,
+                                            vkrt::BufferSlice dst,
+                                            vkrt::Ticket wait_after = {}) noexcept;
 
     // Submits a single zero-copy DMA from a pre-staged pinned host slice into dst.
-    [[nodiscard]] bool copy_async(vkrt::BufferSlice pinned_src,
-                                  vkrt::BufferSlice dst,
-                                  std::uint64_t signal_step,
-                                  std::uint64_t wait_compute_step = 0u) noexcept;
+    [[nodiscard]] vkrt::Ticket copy_async(vkrt::BufferSlice pinned_src,
+                                          vkrt::BufferSlice dst,
+                                          vkrt::Ticket wait_after = {}) noexcept;
 
     // Submits a batch of pre-staged DMA copies under one timeline semaphore signal.
-    [[nodiscard]] bool copy_batch_async(std::span<const vkrt::TransferCopy> copies,
-                                        std::uint64_t signal_step,
-                                        std::uint64_t wait_compute_step = 0u) noexcept;
+    [[nodiscard]] vkrt::Ticket copy_batch_async(std::span<const vkrt::TransferCopy> copies,
+                                                vkrt::Ticket wait_after = {}) noexcept;
 
     // Waits for any in-flight staging transfers to finish before releasing or reusing staging slabs.
     void wait_idle() noexcept;
@@ -72,7 +65,7 @@ private:
     vkrt::ComputeDevice* _dev = nullptr;
     std::size_t _chunk_bytes = kDefaultPipeChunkBytes;
     std::array<vkrt::RawBuffer, 2> _stage{};
-    std::array<std::uint64_t, 2> _stage_step{0u, 0u};
+    std::array<vkrt::Ticket, 2> _stage_ticket{};
     std::size_t _next_stage = 0u;
 };
 

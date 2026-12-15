@@ -14,18 +14,16 @@ struct StreamCache::PrefetchWorker {
     struct Task {
         std::span<const std::byte> blob{};
         vkrt::BufferSlice dst{};
-        std::uint64_t first_step = 0u;
-        std::uint64_t final_step = 0u;
-        std::uint64_t wait_compute = 0u;
+        vkrt::Ticket wait_after{};
     };
 
     DmaPipe& pipe;
     std::mutex mtx{};
     std::condition_variable cv{};
     std::array<Task, kMaxPrefetchBatch> tasks{};
+    std::array<vkrt::Ticket, kMaxPrefetchBatch> results{};
     std::size_t count = 0u;
     bool busy = false;
-    bool result_ok = true;
     bool stop = false;
     std::jthread thread{};
 
@@ -44,15 +42,17 @@ struct StreamCache::PrefetchWorker {
             std::lock_guard lk{mtx};
             count = batch.size();
             std::copy_n(batch.data(), count, tasks.data());
+            results.fill({});
             busy = true;
         }
         cv.notify_one();
     }
 
-    [[nodiscard]] bool wait() noexcept {
+    void wait(std::span<vkrt::Ticket> out_tickets) noexcept {
         std::unique_lock lk{mtx};
         cv.wait(lk, [this] { return !busy; });
-        return result_ok;
+        const std::size_t n = std::min(count, out_tickets.size());
+        std::copy_n(results.data(), n, out_tickets.data());
     }
 
     void run_loop() noexcept {
@@ -63,15 +63,13 @@ struct StreamCache::PrefetchWorker {
             const std::size_t n = count;
             lk.unlock();
 
-            bool all_ok = true;
+            std::array<vkrt::Ticket, kMaxPrefetchBatch> local_results{};
             for (std::size_t i = 0u; i < n; ++i) {
-                all_ok = pipe.stream_async(tasks[i].blob, tasks[i].dst,
-                                           tasks[i].first_step, tasks[i].final_step,
-                                           tasks[i].wait_compute) && all_ok;
+                local_results[i] = pipe.stream_async(tasks[i].blob, tasks[i].dst, tasks[i].wait_after);
             }
 
             lk.lock();
-            result_ok = all_ok;
+            results = local_results;
             busy = false;
             cv.notify_all();
         }
@@ -114,9 +112,7 @@ void StreamCache::init(vkrt::ComputeDevice& dev,
     _vram_bytes = 0u;
     _sched.clear();
     _sched_cursor = 0u;
-    const std::uint64_t base_step = dev.transfer_step();
-    _timeline_counter = base_step;
-    _last_waited_step = base_step;
+    _last_waited_step = 0u;
     _lru_clock = 0u;
     _access_counter = 0u;
     _next_rr = 0u;
@@ -289,27 +285,41 @@ UnitId StreamCache::pop_next_sched(std::size_t max_bytes) noexcept {
     return kInvalidUnit;
 }
 
-// Joins any in-flight prefetch worker and falls back to synchronous upload on error.
+// Joins any in-flight prefetch worker, attaches result Tickets, and falls back to sync upload on error.
 void StreamCache::join_prefetch() noexcept {
     if (!_job_active) return;
-    const bool ok = _job_async ? _worker->wait() : _sync_ok;
+    if (_job_async) _worker->wait(std::span{_job_tickets}.first(_job_count));
+    const std::size_t n = _job_count;
     _job_active = false;
     _job_async = false;
+    _job_count = 0u;
     const std::array<UnitId, kMaxPrefetchBatch> units = _job_units;
     const std::array<std::uint32_t, kMaxPrefetchBatch> used_slots = _job_slots;
+    const std::array<vkrt::Ticket, kMaxPrefetchBatch> tickets = _job_tickets;
     _job_units.fill(kInvalidUnit);
     _job_slots.fill(UINT32_MAX);
-    if (ok || _dev == nullptr) return;
+    _job_tickets.fill({});
+    if (_dev == nullptr) return;
 
-    std::fprintf(stderr, "[vkstream] Warning: async prefetch failed, falling back to synchronous upload.\n");
-    for (std::size_t idx = 0u; idx < kMaxPrefetchBatch; ++idx) {
+    bool warned = false;
+    for (std::size_t idx = 0u; idx < n; ++idx) {
         const UnitId id = units[idx];
         const std::uint32_t s = used_slots[idx];
         if (id >= _units.size() || s >= _slots.size()) continue;
-        const Slot& sl = _slots[s];
+        Slot& sl = _slots[s];
+        if (tickets[idx]) {
+            sl.ready_ticket = tickets[idx];
+            continue;
+        }
+        if (!warned) {
+            std::fprintf(stderr, "[vkstream] Warning: async prefetch failed, falling back to synchronous upload.\n");
+            warned = true;
+        }
         if (!_vram_slabs[sl.slab_idx].upload(_units[id], sl.offset)) {
             std::fprintf(stderr, "[vkstream] Error: synchronous fallback upload failed for unit %u.\n", id);
         }
+        sl.ready_ticket = {};
+        sl.dma_pending = false;
     }
 }
 
@@ -322,25 +332,25 @@ void StreamCache::launch_batch(std::span<const std::pair<std::uint32_t, UnitId>>
 
     // Flush any open compute batch that previously read one of the evicted victim slots without submitting.
     bool flushed_open = false;
-    std::uint64_t open_step = 0u;
+    vkrt::Ticket open_ticket{};
     for (const auto& [s, id] : reqs) {
         (void)id;
         Slot& sl = _slots[s];
         if (!sl.needs_submit) continue;
         if (!flushed_open) {
-            open_step = _dev->split_batch(false);
+            open_ticket = _dev->split_batch(false);
             flushed_open = true;
         }
-        sl.busy_step = std::max(sl.busy_step, open_step);
+        if (open_ticket.step > sl.busy_ticket.step) sl.busy_ticket = open_ticket;
         sl.needs_submit = false;
     }
 
-    auto assign_slot = [&](std::uint32_t s, UnitId id, std::uint64_t step) noexcept {
+    auto assign_slot = [&](std::uint32_t s, UnitId id, vkrt::Ticket ready_ticket) noexcept {
         Slot& sl = _slots[s];
         if (sl.unit != kInvalidUnit) set_lookup(sl.unit, UINT32_MAX);
         sl.unit = id;
         set_lookup(id, s);
-        sl.ready_step = step;
+        sl.ready_ticket = ready_ticket;
         sl.dma_pending = true;
         sl.last_used = ++_lru_clock;
         if (lock_launched) sl.locked = true;
@@ -364,22 +374,26 @@ void StreamCache::launch_batch(std::span<const std::pair<std::uint32_t, UnitId>>
 
     // Zero-copy fast path for all pinned-host items in one transfer batch & one semaphore signal.
     if (pinned_cnt > 0u) {
-        const std::uint64_t step = ++_timeline_counter;
-        std::uint64_t max_wait_comp = 0u;
+        vkrt::Ticket max_wait_comp{};
         std::array<vkrt::TransferCopy, kMaxPrefetchBatch> copies{};
         for (std::size_t idx = 0u; idx < pinned_cnt; ++idx) {
             const std::uint32_t s = pinned_reqs[idx].first;
             const UnitId id = pinned_reqs[idx].second;
-            max_wait_comp = std::max(max_wait_comp, _slots[s].busy_step);
-            assign_slot(s, id, step);
+            if (_slots[s].busy_ticket.step > max_wait_comp.step) max_wait_comp = _slots[s].busy_ticket;
+            assign_slot(s, id, {});
             const Slot& sl = _slots[s];
             copies[idx] = {
                 pinned_slices[idx],
                 _vram_slabs[sl.slab_idx].slice(sl.offset, pinned_slices[idx].bytes),
             };
         }
-        if (!_pipe.copy_batch_async(std::span<const vkrt::TransferCopy>{copies.data(), pinned_cnt},
-                                    step, max_wait_comp)) {
+        const vkrt::Ticket ready = _pipe.copy_batch_async(std::span<const vkrt::TransferCopy>{copies.data(), pinned_cnt},
+                                                          max_wait_comp);
+        if (ready) {
+            for (std::size_t idx = 0u; idx < pinned_cnt; ++idx) {
+                _slots[pinned_reqs[idx].first].ready_ticket = ready;
+            }
+        } else {
             for (std::size_t idx = 0u; idx < pinned_cnt; ++idx) {
                 const auto [s, id] = pinned_reqs[idx];
                 const Slot& sl = _slots[s];
@@ -394,6 +408,7 @@ void StreamCache::launch_batch(std::span<const std::pair<std::uint32_t, UnitId>>
     bool thread_safe = true;
     _job_units.fill(kInvalidUnit);
     _job_slots.fill(UINT32_MAX);
+    _job_tickets.fill({});
 
     for (std::size_t idx = 0u; idx < host_cnt; ++idx) {
         const std::uint32_t s = host_reqs[idx].first;
@@ -402,16 +417,12 @@ void StreamCache::launch_batch(std::span<const std::pair<std::uint32_t, UnitId>>
         const vkrt::RawBuffer& slab = _vram_slabs[_slots[s].slab_idx];
         const vkrt::BufferSlice dst_slice = slab.slice(_slots[s].offset, blob.size());
         const bool direct_coherent = (dst_slice.mapped_bytes() != nullptr && dst_slice.is_coherent());
-        const std::uint64_t n_steps = _pipe.required_steps(blob.size(), dst_slice);
-        const std::uint64_t first_step = _timeline_counter + 1ULL;
-        const std::uint64_t final_step = _timeline_counter + n_steps;
-        _timeline_counter = final_step;
 
         if (_cfg.on_will_need != nullptr && !blob.empty()) {
             _cfg.on_will_need(id, blob, _cfg.advise_ctx);
         }
-        tasks[idx] = PrefetchWorker::Task{blob, dst_slice, first_step, final_step, _slots[s].busy_step};
-        assign_slot(s, id, final_step);
+        tasks[idx] = PrefetchWorker::Task{blob, dst_slice, _slots[s].busy_ticket};
+        assign_slot(s, id, {});
         _job_units[idx] = id;
         _job_slots[idx] = s;
         thread_safe = thread_safe && (_dev->has_dedicated_transfer() || direct_coherent);
@@ -430,19 +441,17 @@ void StreamCache::launch_batch(std::span<const std::pair<std::uint32_t, UnitId>>
         }
         if (_worker) {
             _worker->submit(std::span{tasks}.first(host_cnt));
+            _job_count = host_cnt;
             _job_active = true;
             _job_async = true;
             return;
         }
     }
 
-    bool all_ok = true;
     for (std::size_t idx = 0u; idx < host_cnt; ++idx) {
-        all_ok = _pipe.stream_async(tasks[idx].blob, tasks[idx].dst,
-                                    tasks[idx].first_step, tasks[idx].final_step,
-                                    tasks[idx].wait_compute) && all_ok;
+        _job_tickets[idx] = _pipe.stream_async(tasks[idx].blob, tasks[idx].dst, tasks[idx].wait_after);
     }
-    _sync_ok = all_ok;
+    _job_count = host_cnt;
     _job_active = true;
     _job_async = false;
 }
@@ -488,14 +497,14 @@ void StreamCache::unlock_resident(std::span<const UnitId> ids, bool submit_now) 
     }
     if (!any_resident) return;
 
-    std::uint64_t step = 0u;
-    if (submit_now) step = _dev->split_batch(false);
+    vkrt::Ticket ticket{};
+    if (submit_now) ticket = _dev->split_batch(false);
     for (const UnitId id : ids) {
         const std::uint32_t s = find_slot(id);
         if (s == UINT32_MAX) continue;
         Slot& sl = _slots[s];
         if (submit_now) {
-            sl.busy_step = step;
+            sl.busy_ticket = ticket;
             sl.needs_submit = false;
         } else {
             sl.needs_submit = true;
@@ -529,16 +538,18 @@ void StreamCache::prefetch(std::span<const UnitId> ids, SlotClass cls, bool lock
 std::uint64_t StreamCache::acquire(UnitId id, SlotClass cls, bool hold_lock) noexcept {
     assert(_dev != nullptr && id < _units.size() && "StreamCache::acquire invalid unit");
     std::uint32_t s = find_slot(id);
-    if (s != UINT32_MAX && (!_slots[s].dma_pending || _slots[s].ready_step <= _last_waited_step)) {
+    if (s != UINT32_MAX &&
+        (!_slots[s].dma_pending ||
+         (_slots[s].ready_ticket && _slots[s].ready_ticket.step <= _last_waited_step))) {
         ++_hits;
         bump_freq(id);
         Slot& sl = _slots[s];
         sl.dma_pending = false;
         sl.last_used = ++_lru_clock;
         if (hold_lock) sl.locked = true;
-        if (sl.ready_step > _last_waited_step) {
-            _dev->wait_transfer_on_gpu(sl.ready_step);
-            _last_waited_step = sl.ready_step;
+        if (sl.ready_ticket && sl.ready_ticket.step > _last_waited_step) {
+            _dev->wait_device(sl.ready_ticket);
+            _last_waited_step = sl.ready_ticket.step;
         }
         return slot_addr(s);
     }
@@ -554,8 +565,8 @@ std::uint64_t StreamCache::acquire(UnitId id, SlotClass cls, bool hold_lock) noe
         const std::array<std::pair<std::uint32_t, UnitId>, 1> req{{{s, id}}};
         launch_batch(req, true);
     }
-    for (const UnitId job_id : _job_units) {
-        if (job_id == id) {
+    for (std::size_t idx = 0u; idx < _job_count; ++idx) {
+        if (_job_units[idx] == id) {
             join_prefetch();
             break;
         }
@@ -565,8 +576,10 @@ std::uint64_t StreamCache::acquire(UnitId id, SlotClass cls, bool hold_lock) noe
     sl.locked = true;
     sl.last_used = ++_lru_clock;
 
-    _dev->wait_transfer_on_gpu(sl.ready_step);
-    _last_waited_step = std::max(_last_waited_step, sl.ready_step);
+    if (sl.ready_ticket) {
+        _dev->wait_device(sl.ready_ticket);
+        _last_waited_step = std::max(_last_waited_step, sl.ready_ticket.step);
+    }
     _dev->begin_batch();
     return slot_addr(s);
 }
@@ -588,7 +601,7 @@ void StreamCache::release(UnitId id, UnitId explicit_next, bool prefetch_next, b
         return;
     }
 
-    sl.busy_step = _dev->split_batch(false);
+    sl.busy_ticket = _dev->split_batch(false);
     sl.needs_submit = false;
     sl.locked = false;
     if (!prefetch_next) return;

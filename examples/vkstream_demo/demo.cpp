@@ -42,17 +42,15 @@ int main() {
         vkrt::RawBuffer gpu_dst = dev.alloc_raw(kBlobBytes);
         vkstream::DmaPipe pipe{dev};
 
-        // Compute how many timeline steps this transfer needs (here: 2 chunks).
-        const std::uint64_t steps = pipe.required_steps(kBlobBytes, gpu_dst);
-
-        // Start async upload on the transfer queue (steps 1 .. steps).
-        if (!pipe.stream_async(host_data, gpu_dst, 1ULL, steps)) {
+        // Start async upload on the transfer queue and get a Ticket.
+        const vkrt::Ticket uploaded = pipe.stream_async(host_data, gpu_dst);
+        if (!uploaded) {
             std::fprintf(stderr, "Example 1 (DmaPipe) failed.\n");
             return 1;
         }
 
-        // Order GPU compute to wait for step `steps` without blocking the CPU.
-        dev.wait_transfer_on_gpu(steps);
+        // Order GPU compute to wait for the upload without blocking the CPU.
+        dev.wait_device(uploaded);
 
         // Verify the data arrived intact on the GPU.
         std::vector<std::byte> check(kBlobBytes);

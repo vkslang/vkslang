@@ -6,7 +6,7 @@
 //   1. Multiple CPU threads recording GPU batches concurrently via
 //      `dev.scoped_batch_async()` with ring-buffered scratch allocations
 //      (`batch.alloc<T>`) and zero locks during command recording.
-//   2. Cross-batch GPU-side ordering (`batch.wait_on_gpu(ticket)`) without
+//   2. Cross-batch GPU-side ordering (`batch.wait_device(ticket)`) without
 //      blocking the CPU between producer and consumer dispatches.
 // =============================================================================
 
@@ -83,7 +83,7 @@ int main() {
                     const float beta  = -0.25f * static_cast<float>(step + 1);
 
                     vkrt::ScopedBatchAsync batch = dev.scoped_batch_async();
-                    if (last) batch.wait_on_gpu(last); // Preserve per-worker write order to worker_outs[w]
+                    if (last) batch.wait_device(last); // Preserve per-worker write order to worker_outs[w]
                     vkrt::ArenaView<float> tmp = batch.alloc<float>(kCount, 0.0f);
                     kDemoAxpby.launch(batch, grid,
                                       {.a = gpu_a, .b = gpu_b, .alpha_beta = {alpha, beta}},
@@ -95,7 +95,7 @@ int main() {
                         return;
                     }
                 }
-                dev.wait(last);
+                dev.wait_host(last);
             });
         }
     }
@@ -138,7 +138,7 @@ int main() {
     vkrt::Ticket t2{};
     {
         vkrt::ScopedBatchAsync b2 = dev.scoped_batch_async();
-        b2.wait_on_gpu(t1); // GPU waits for stage1 before reading it; CPU keeps going
+        b2.wait_device(t1); // GPU waits for stage1 before reading it; CPU keeps going
         kDemoAxpby.launch(b2, grid, {.a = stage1, .b = gpu_b, .alpha_beta = {0.5f, -1.0f}}, {.dst = stage2});
         t2 = b2.submit();
     }
@@ -153,7 +153,7 @@ int main() {
         expected[i] = 0.5f * s1 - 1.0f * host_b[i];
     }
     const float err_chain = max_diff(got, expected);
-    std::printf("[async_demo] 2. Cross-batch GPU wait_on_gpu(ticket): max_err=%.2e\n",
+    std::printf("[async_demo] 2. Cross-batch GPU wait_device(ticket): max_err=%.2e\n",
                 static_cast<double>(err_chain));
 
     if (worst_mt > 1e-4f || err_chain > 1e-4f) {

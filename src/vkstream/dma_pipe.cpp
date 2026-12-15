@@ -26,90 +26,77 @@ void DmaPipe::init(vkrt::ComputeDevice& dev, std::size_t chunk_bytes) noexcept {
     _dev = &dev;
     _chunk_bytes = std::max<std::size_t>(kDefaultAlignBytes, chunk_bytes);
     _stage = {};
-    _stage_step = {0u, 0u};
+    _stage_ticket = {};
     _next_stage = 0u;
 }
 
-// Returns how many timeline steps stream_async() will signal for byte_len into dst.
-std::uint64_t DmaPipe::required_steps(std::size_t byte_len, vkrt::BufferSlice dst) const noexcept {
-    const bool direct_coherent = (dst.mapped_bytes() != nullptr && dst.is_coherent());
-    if (byte_len == 0u || direct_coherent) return 1ULL;
-    return std::max<std::uint64_t>(1ULL, div_ceil(byte_len, _chunk_bytes));
-}
-
 // Streams arbitrary host bytes into dst via Ping/Pong pinned staging or direct UMA memcpy.
-bool DmaPipe::stream_async(std::span<const std::byte> host_src,
-                           vkrt::BufferSlice dst,
-                           std::uint64_t first_step,
-                           std::uint64_t final_step,
-                           std::uint64_t wait_compute_step) noexcept {
+vkrt::Ticket DmaPipe::stream_async(std::span<const std::byte> host_src,
+                                   vkrt::BufferSlice dst,
+                                   vkrt::Ticket wait_after) noexcept {
     assert(_dev != nullptr && "DmaPipe used before init()");
-    if (host_src.empty()) return _dev->transfer_async({}, final_step, 0u);
+    if (host_src.empty()) return _dev->transfer_async({}, wait_after);
     assert(dst.bytes >= host_src.size() && "DmaPipe destination slice smaller than host source");
 
     // On UMA/ReBAR coherent slots, wait for prior compute and copy directly via parallel memcpy.
     if (dst.mapped_bytes() != nullptr && dst.is_coherent()) {
-        if (wait_compute_step > 0u) _dev->wait_compute(wait_compute_step);
+        if (wait_after) _dev->wait_host(wait_after);
         parallel_copy(dst.mapped_bytes(), host_src);
-        return _dev->transfer_async({}, final_step, 0u);
+        return _dev->transfer_async({});
     }
 
     const std::size_t stage_cap = std::min(host_src.size(), _chunk_bytes);
     for (std::size_t s = 0; s < 2u; ++s) {
         if (_stage[s].bytes() >= stage_cap) continue;
-        if (_stage_step[s] > 0u) {
-            _dev->wait_transfer(_stage_step[s]);
-            _stage_step[s] = 0u;
+        if (_stage_ticket[s]) {
+            _dev->wait_host(_stage_ticket[s]);
+            _stage_ticket[s] = {};
         }
         _stage[s] = _dev->alloc_raw_host(stage_cap);
         if (_stage[s].empty() || _stage[s].mapped_bytes() == nullptr) {
-            (void)_dev->transfer_async({}, final_step, 0u);
-            return false;
+            return {};
         }
     }
 
-    std::uint64_t cur_step = first_step;
-    for (std::size_t off = 0; off < host_src.size(); off += _chunk_bytes, ++cur_step) {
+    vkrt::Ticket last_ticket{};
+    for (std::size_t off = 0; off < host_src.size(); off += _chunk_bytes) {
         const std::size_t chunk_len = std::min(_chunk_bytes, host_src.size() - off);
         const std::size_t buf_slot = _next_stage & 1u;
         ++_next_stage;
-        if (_stage_step[buf_slot] > 0u) _dev->wait_transfer(_stage_step[buf_slot]);
+        if (_stage_ticket[buf_slot]) _dev->wait_host(_stage_ticket[buf_slot]);
 
         parallel_copy(_stage[buf_slot].mapped_bytes(), host_src.subspan(off, chunk_len));
         const vkrt::TransferCopy cp{_stage[buf_slot].slice(0u, chunk_len), dst.slice(off, chunk_len)};
-        if (!_dev->transfer_async(std::span<const vkrt::TransferCopy>{&cp, 1u}, cur_step, wait_compute_step)) {
-            if (cur_step < final_step) (void)_dev->transfer_async({}, final_step, 0u);
-            return false;
-        }
-        _stage_step[buf_slot] = cur_step;
+        last_ticket = _dev->transfer_async(std::span<const vkrt::TransferCopy>{&cp, 1u},
+                                           (off == 0u) ? wait_after : vkrt::Ticket{});
+        if (!last_ticket) return {};
+        _stage_ticket[buf_slot] = last_ticket;
     }
-    return true;
+    return last_ticket;
 }
 
 // Submits a single zero-copy DMA from a pre-staged pinned host slice into dst.
-bool DmaPipe::copy_async(vkrt::BufferSlice pinned_src,
-                         vkrt::BufferSlice dst,
-                         std::uint64_t signal_step,
-                         std::uint64_t wait_compute_step) noexcept {
+vkrt::Ticket DmaPipe::copy_async(vkrt::BufferSlice pinned_src,
+                                 vkrt::BufferSlice dst,
+                                 vkrt::Ticket wait_after) noexcept {
     const std::array<vkrt::TransferCopy, 1> copies{{{pinned_src, dst}}};
-    return copy_batch_async(copies, signal_step, wait_compute_step);
+    return copy_batch_async(copies, wait_after);
 }
 
 // Submits a batch of pre-staged DMA copies under one timeline semaphore signal.
-bool DmaPipe::copy_batch_async(std::span<const vkrt::TransferCopy> copies,
-                               std::uint64_t signal_step,
-                               std::uint64_t wait_compute_step) noexcept {
+vkrt::Ticket DmaPipe::copy_batch_async(std::span<const vkrt::TransferCopy> copies,
+                                       vkrt::Ticket wait_after) noexcept {
     assert(_dev != nullptr && "DmaPipe used before init()");
-    return _dev->transfer_async(copies, signal_step, wait_compute_step);
+    return _dev->transfer_async(copies, wait_after);
 }
 
 // Waits for any in-flight staging transfers to finish before releasing or reusing staging slabs.
 void DmaPipe::wait_idle() noexcept {
     if (_dev == nullptr) return;
     for (std::size_t s = 0; s < 2u; ++s) {
-        if (_stage_step[s] > 0u) {
-            _dev->wait_transfer(_stage_step[s]);
-            _stage_step[s] = 0u;
+        if (_stage_ticket[s]) {
+            _dev->wait_host(_stage_ticket[s]);
+            _stage_ticket[s] = {};
         }
     }
 }

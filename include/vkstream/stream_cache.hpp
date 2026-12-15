@@ -229,8 +229,8 @@ private:
         std::size_t offset = 0u;
         std::size_t capacity = 0u;
         UnitId unit = kInvalidUnit;
-        std::uint64_t ready_step = 0u;
-        std::uint64_t busy_step = 0u;
+        vkrt::Ticket ready_ticket{};
+        vkrt::Ticket busy_ticket{};
         std::uint64_t last_used = 0u;
         SlotClass slot_class = SlotClass::General;
         bool dma_pending = false;
@@ -265,7 +265,6 @@ private:
 
     std::vector<UnitId> _sched{};
     std::size_t _sched_cursor = 0u;
-    std::uint64_t _timeline_counter = 0u;
     std::uint64_t _last_waited_step = 0u;
     std::uint64_t _lru_clock = 0u;
     std::uint64_t _access_counter = 0u;
@@ -282,9 +281,10 @@ private:
     std::unique_ptr<PrefetchWorker, WorkerDeleter> _worker{};
     bool _job_active = false;
     bool _job_async = false;
-    bool _sync_ok = true;
+    std::size_t _job_count = 0u;
     std::array<UnitId, kMaxPrefetchBatch> _job_units{};
     std::array<std::uint32_t, kMaxPrefetchBatch> _job_slots{};
+    std::array<vkrt::Ticket, kMaxPrefetchBatch> _job_tickets{};
 };
 
 // Non-movable RAII guard acquiring a StreamCache unit on construction and releasing it on destruction.

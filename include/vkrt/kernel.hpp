@@ -44,6 +44,29 @@ struct Grid {
     }
 };
 
+// GPU-side 3D dispatch grid: a VRAM slice holding 3 uint32_t workgroup counts [x, y, z].
+struct GpuGrid {
+    BufferSlice slice{};
+
+    constexpr GpuGrid() noexcept = default;
+    constexpr explicit GpuGrid(BufferSlice s) noexcept : slice(s) {
+        assert((slice.empty() || (slice.bytes >= 3u * sizeof(std::uint32_t) && (slice.offset % 4u) == 0u)) &&
+               "GpuGrid requires 4-byte aligned slice of at least 3 uint32_t elements");
+    }
+    constexpr explicit GpuGrid(const Buffer<std::uint32_t>& buf, std::size_t elem_offset = 0) noexcept
+        : GpuGrid(buf.slice(elem_offset)) {}
+    template <typename T>
+        requires (!std::same_as<std::remove_cv_t<T>, std::uint32_t>)
+    explicit GpuGrid(const Buffer<T>&) = delete;
+
+    [[nodiscard]] constexpr bool empty() const noexcept { return slice.empty(); }
+    [[nodiscard]] constexpr DevicePtr<std::uint32_t> ptr() const noexcept { return slice.ptr<std::uint32_t>(); }
+    constexpr operator DevicePtr<std::uint32_t>() const noexcept { return ptr(); }
+};
+
+static_assert(std::is_convertible_v<GpuGrid, DevicePtr<std::uint32_t>>);
+static_assert(!std::is_constructible_v<GpuGrid, const Buffer<float>&>);
+
 // Optional profiler metadata attached to a kernel dispatch.
 struct ProfTag {
     std::uint64_t bytes = 0;
@@ -54,7 +77,6 @@ struct ProfTag {
 // Optional barrier and profiler metadata attached to a single kernel dispatch.
 struct DispatchOpts {
     bool barrier_after = true;
-    bool include_indirect = false;
     ProfTag prof{};
 };
 
@@ -174,19 +196,17 @@ struct KernelSpec {
     // Computes workgroup counts covering count threads using this kernel's [numthreads(X, 1, 1)].
     [[nodiscard]] constexpr Grid workgroups(std::uint32_t count) const noexcept { return Grid::workgroups(count, workgroup.x); }
 
-    // Dispatches this compute kernel directly on grid (or indirectly from indirect_slice).
+    // Dispatches this compute kernel directly on grid (or using a GPU-side GpuGrid).
     void launch(ComputeDevice& dev, Grid grid, const Blocks&... blocks) const noexcept;
     void launch(ComputeDevice& dev, Grid grid, DispatchOpts opts, const Blocks&... blocks) const noexcept;
-    void launch_indirect(ComputeDevice& dev, BufferSlice indirect_slice, const Blocks&... blocks) const noexcept;
-    void launch_indirect(ComputeDevice& dev, BufferSlice indirect_slice, DispatchOpts opts,
-                         const Blocks&... blocks) const noexcept;
+    void launch(ComputeDevice& dev, GpuGrid grid, const Blocks&... blocks) const noexcept;
+    void launch(ComputeDevice& dev, GpuGrid grid, DispatchOpts opts, const Blocks&... blocks) const noexcept;
 
     // Records this compute kernel into an async thread-local batch (lock-free recording).
     void launch(ScopedBatchAsync& batch, Grid grid, const Blocks&... blocks) const noexcept;
     void launch(ScopedBatchAsync& batch, Grid grid, DispatchOpts opts, const Blocks&... blocks) const noexcept;
-    void launch_indirect(ScopedBatchAsync& batch, BufferSlice indirect_slice, const Blocks&... blocks) const noexcept;
-    void launch_indirect(ScopedBatchAsync& batch, BufferSlice indirect_slice, DispatchOpts opts,
-                         const Blocks&... blocks) const noexcept;
+    void launch(ScopedBatchAsync& batch, GpuGrid grid, const Blocks&... blocks) const noexcept;
+    void launch(ScopedBatchAsync& batch, GpuGrid grid, DispatchOpts opts, const Blocks&... blocks) const noexcept;
 };
 
 // KernelSpec paired with a generated named-parameter aggregate ArgsT (exposing .tie()).
@@ -194,19 +214,16 @@ template <typename ArgsT, PushStruct... Blocks>
 struct Kernel : KernelSpec<Blocks...> {
     using Args = ArgsT;
     using KernelSpec<Blocks...>::launch;
-    using KernelSpec<Blocks...>::launch_indirect;
 
     void launch(ComputeDevice& dev, Grid grid, const Args& args) const noexcept;
     void launch(ComputeDevice& dev, Grid grid, DispatchOpts opts, const Args& args) const noexcept;
-    void launch_indirect(ComputeDevice& dev, BufferSlice indirect_slice, const Args& args) const noexcept;
-    void launch_indirect(ComputeDevice& dev, BufferSlice indirect_slice, DispatchOpts opts,
-                         const Args& args) const noexcept;
+    void launch(ComputeDevice& dev, GpuGrid grid, const Args& args) const noexcept;
+    void launch(ComputeDevice& dev, GpuGrid grid, DispatchOpts opts, const Args& args) const noexcept;
 
     void launch(ScopedBatchAsync& batch, Grid grid, const Args& args) const noexcept;
     void launch(ScopedBatchAsync& batch, Grid grid, DispatchOpts opts, const Args& args) const noexcept;
-    void launch_indirect(ScopedBatchAsync& batch, BufferSlice indirect_slice, const Args& args) const noexcept;
-    void launch_indirect(ScopedBatchAsync& batch, BufferSlice indirect_slice, DispatchOpts opts,
-                         const Args& args) const noexcept;
+    void launch(ScopedBatchAsync& batch, GpuGrid grid, const Args& args) const noexcept;
+    void launch(ScopedBatchAsync& batch, GpuGrid grid, DispatchOpts opts, const Args& args) const noexcept;
 };
 
 // Untyped low-level dispatch hooks implemented inside device.cpp behind the Vulkan firewall.

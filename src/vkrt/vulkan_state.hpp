@@ -95,6 +95,7 @@ struct DeviceImpl {
     bool transfer_queue_shared = false;
 
     std::mutex compute_queue_mutex{};
+    std::mutex transfer_mutex{};
     std::mutex pipeline_mutex{};
     std::mutex staging_mutex{};
     std::mutex lane_create_mutex{};

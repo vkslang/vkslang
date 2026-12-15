@@ -17,15 +17,15 @@ It is **not** a graphics engine — there are no swapchains, render passes, desc
 | :--- | :--- | :--- |
 | `ComputeDevice`, `DeviceKind` | [device.hpp](../include/vkrt/device.hpp) | Your GPU handle (`create()`, `kind()` = `Discrete` / `Integrated` / `Cpu`). Allocates memory, launches shaders, and runs copies. |
 | `Buffer<T>`, `RawBuffer` | [buffer.hpp](../include/vkrt/buffer.hpp) | Owns GPU VRAM (`alloc<T>`) or fast-transfer CPU RAM (`alloc_host<T>`). `.slice()` uses elements on `Buffer<T>` and bytes on `RawBuffer`. |
-| `BufferSlice` | [buffer.hpp](../include/vkrt/buffer.hpp) | Lightweight byte-level view of part of a buffer (`.slice(byte_off, byte_len)`). Passed to `copy()`, `fill()`, and `launch_indirect()`. |
+| `BufferSlice` | [buffer.hpp](../include/vkrt/buffer.hpp) | Lightweight byte-level view of part of a buffer (`.slice(byte_off, byte_len)`). Passed to `copy()`, `fill()`, and `GpuGrid`. |
 | `DevicePtr<T>` | [buffer.hpp](../include/vkrt/buffer.hpp) | Type-safe 64-bit GPU pointer for shader structs (catches wrong element types or raw integers at compile time). |
 | `DeviceView<T, Rank>` | [buffer.hpp](../include/vkrt/buffer.hpp) | GPU pointer + N-D `shape[Rank]` (default `Rank = 1`) matching Slang's `DeviceView<T, Rank>` struct byte-for-byte. |
 | `ScratchArena`, `ArenaScope`, `ArenaView<T>` | [arena.hpp](../include/vkrt/arena.hpp) | One pre-allocated GPU slab that hands out temporary arrays instantly by moving a pointer — no slow per-step Vulkan allocations. |
 | `ArenaLayout`, `SlabLayout` | [arena.hpp](../include/vkrt/arena.hpp), [slang_abi.hpp](../include/vkrt/slang_abi.hpp) | Pre-computes aligned offsets inside a `ScratchArena` (256 B) or raw workspace slab (64 B) so multiple arrays pack cleanly. |
 | `Batch`, `ScopedBatch` | [device.hpp](../include/vkrt/device.hpp) | Bundles multiple launches, copies, and fills into one GPU submission. `ScopedBatch` also resets temporary arena memory at `}`. |
-| `ScopedBatchAsync`, `Ticket` | [device.hpp](../include/vkrt/device.hpp) | Thread-safe, lock-free async batch backed by a pooled lane + 4-slot ring arena. Submits without CPU wait and returns a `Ticket` for `dev.wait(ticket)` or `batch.wait_on_gpu(ticket)`. |
+| `ScopedBatchAsync`, `Ticket` | [device.hpp](../include/vkrt/device.hpp) | Thread-safe, lock-free async batch (`scoped_batch_async()`). Any async compute or copy returns a `Ticket` for `dev.wait_host(t)` (CPU) or `wait_device(t)` (GPU). |
 | `TransferCopy` | [device.hpp](../include/vkrt/device.hpp) | `{src, dst}` pair of `BufferSlice`s passed to `copy()` or `transfer_async()`. |
-| `Grid`, `DispatchOpts` | [kernel.hpp](../include/vkrt/kernel.hpp) | Launch thread-group counts `(x, y, z)` (`kMyKernel.workgroups(count)`) and optional barrier/profiler flags. |
+| `Grid`, `GpuGrid`, `DispatchOpts` | [kernel.hpp](../include/vkrt/kernel.hpp) | Launch thread-group counts `(x, y, z)` on the CPU (`Grid`) or from VRAM (`GpuGrid`), plus optional barrier/profiler flags. |
 | `Kernel`, `KernelSpec` | [kernel.hpp](../include/vkrt/kernel.hpp) | Auto-generated object (`kMyKernel`) holding the compiled shader, thread-group size, and typed `launch()` (also emits `<Kernel>Args`). |
 | `vkrt::slang` PODs & pointer aliases | [slang_abi.hpp](../include/vkrt/slang_abi.hpp) | `Float2`–`Float4`, `Uint2`–`Uint4`, `Int2`–`Int4`, and `FloatPtr`–`Uvec4Ptr` matching Slang scalar layout. |
 
@@ -109,21 +109,21 @@ vkrt::ScratchArena arena = dev.alloc_arena(32ULL << 20); // Your own 32 MiB scra
 ```
 
 **3c. Non-blocking submit (`Batch::submit_async`) — when the CPU should not wait:**
-Use this when the CPU should keep working (preparing the next step or streaming data) while the GPU computes. You must keep `ArenaScope` alive until `dev.wait_compute(step)` finishes — otherwise the arena would reset while the GPU is still reading `tmp`.
+Use this when the CPU should keep working (preparing the next step or streaming data) while the GPU computes. It returns a `Ticket`. Keep `ArenaScope` alive until `dev.wait_host(ticket)` finishes — otherwise the arena would reset while the GPU is still reading `tmp`.
 
 ```cpp
 vkrt::ScratchArena& arena = dev.default_arena(); // Or your own dev.alloc_arena(...)
 {
     vkrt::ArenaScope scope = arena.scope();
     vkrt::ArenaView<float> tmp = scope.alloc<float>(count);
-    std::uint64_t step = 0;
+    vkrt::Ticket ticket{};
     {
         vkrt::Batch batch = dev.batch();
         kDemoAxpby.launch(dev, grid, args);
-        step = batch.submit_async(); // Starts GPU work and returns to CPU right away
+        ticket = batch.submit_async(); // Starts GPU work and returns to CPU right away
     }
     // ... CPU can do other work here ...
-    dev.wait_compute(step); // Wait before `}` rewinds `tmp`
+    dev.wait_host(ticket); // Wait before `}` rewinds `tmp`
 }
 ```
 
@@ -141,7 +141,7 @@ auto mat_a = sl.tensor<float>(rows, cols); // DeviceView<float, 2> inside `raw`
 ```
 
 **3e. Lock-free multi-threaded async batches (`ScopedBatchAsync` + `Ticket`) — when multiple CPU threads record concurrently:**
-Each `dev.scoped_batch_async()` acquires a pooled lane + 4-slot ring arena in ~0 ns, records `alloc`/`launch`/`copy`/`fill` lock-free, and submits asynchronously at `}` (or `.submit()`). Use `batch.wait_on_gpu(ticket)` to chain dependent batches on the GPU, and `dev.wait(ticket)` or `dev.wait_all()` before reading results on the CPU ([full demo](../examples/async_demo/demo.cpp)):
+Each `dev.scoped_batch_async()` acquires a pooled lane + 4-slot ring arena in ~0 ns, records `alloc`/`launch`/`copy`/`fill` lock-free, and submits asynchronously at `}` (or `.submit()`). Use `batch.wait_device(ticket)` to chain dependent batches on the GPU, and `dev.wait_host(ticket)` or `dev.wait_all()` before reading results on the CPU ([full demo](../examples/async_demo/demo.cpp)):
 
 ```cpp
 vkrt::Ticket t1{};
@@ -154,23 +154,47 @@ vkrt::Ticket t1{};
 }
 {
     vkrt::ScopedBatchAsync batch = dev.scoped_batch_async();
-    batch.wait_on_gpu(t1); // GPU waits for t1; CPU keeps going
+    batch.wait_device(t1); // GPU waits for t1; CPU keeps going
     kDemoAxpby.launch(batch, grid, {.a = stage1, .b = b, .alpha_beta = {0.5f, -1.0f}}, {.dst = stage2});
 }
 dev.wait_all();
 ```
 
-### 4. GPU-Driven Grid & Async DMA (`launch_indirect`, `alloc_host`, `TransferCopy`, `transfer_async`)
+### 4. GPU-Chosen Grid Size (`GpuGrid`, `alloc_grid`)
 
-Use `launch_indirect` when another kernel wrote `[x, y, z]` into VRAM, and `alloc_host<T>` + `transfer_async` to copy `TransferCopy` pairs over PCIe in the background (timeline steps must strictly increase):
+Normally, the CPU passes a fixed `Grid` to `launch()`. When only the GPU knows how much work there is (for example, after a filter kernel counts matching items), allocate a `GpuGrid` inside the batch so the first kernel writes `[x, y, z]` workgroup counts and the second kernel launches directly with it:
+
+* **`guard.alloc_grid()` (`GpuGrid`)**: Reserves 3 `uint32_t` numbers `[x, y, z]` in scratch VRAM. It passes straight into shader `uint32_t*` fields and into `launch()`. (For a persistent buffer, wrap `dev.alloc<std::uint32_t>(3)` in `vkrt::GpuGrid{buf}`.)
+* **`launch(dev, gpu_grid, ...)`**: Automatically waits on the GPU for prior writes to `gpu_grid`, then runs the kernel using the `[x, y, z]` grid stored in VRAM instead of a CPU `Grid`.
 
 ```cpp
-vkrt::Buffer<std::uint32_t> indirect_grid = dev.alloc<std::uint32_t>(3);
-kMyKernel.launch_indirect(dev, indirect_grid, {.src = buf}, {.dst = buf});
+{
+    vkrt::ScopedBatch guard = dev.scoped_batch();
+    vkrt::GpuGrid gpu_grid = guard.alloc_grid();
+    // 1. Producer kernel writes [x, y, z] workgroup counts into `gpu_grid`.
+    kCountWork.launch(dev, count_grid, {.src = buf}, {.grid_out = gpu_grid});
+    // 2. Consumer kernel reads [x, y, z] straight from VRAM (no CPU wait or readback).
+    kMyKernel.launch(dev, gpu_grid, {.src = buf}, {.dst = buf});
+}
+```
 
+### 5. Background Copies Between CPU and GPU (`alloc_host`, `TransferCopy`, `transfer_async`, `Ticket`)
+
+`upload()` and `download()` block the CPU until the copy finishes. To keep the CPU working while data moves over PCIe, start a background copy with `transfer_async`:
+
+* **`alloc_host<T>(count)`**: Allocates CPU RAM that the GPU can copy directly over PCIe ("pinned" memory). Write or read it on the CPU via `.mapped()`.
+* **`TransferCopy{src, dst}`**: One `{source, destination}` pair of buffer slices to copy (CPU → GPU or GPU → CPU).
+* **`dev.transfer_async(copies)`**: Starts copying all `TransferCopy` pairs in the background and returns a `Ticket` right away.
+* **`dev.wait_device(ticket)`**: Makes the GPU's next compute launch wait until the copy finishes (the CPU keeps running). Use `dev.wait_host(ticket)` when the CPU needs to wait (for example, before reading downloaded data).
+
+```cpp
 vkrt::Buffer<float> pinned = dev.alloc_host<float>(count);
+std::ranges::fill(pinned.mapped(), 1.0f); // Fill pinned CPU RAM
+
 const std::array<vkrt::TransferCopy, 1> copies{{{pinned, buf}}}; // {src, dst}
-const std::uint64_t step = dev.transfer_step() + 1ULL;
-(void)dev.transfer_async(copies, step); // Starts background DMA copy
-dev.wait_transfer_on_gpu(step);         // Next compute launch waits on GPU; CPU keeps going
+const vkrt::Ticket copied = dev.transfer_async(copies); // Starts background PCIe copy
+// ... CPU can prepare the next step here ...
+
+dev.wait_device(copied); // GPU waits for copy before running the kernel
+kMyKernel.launch(dev, grid, {.src = buf}, {.dst = out});
 ```

@@ -29,15 +29,12 @@ Short snippets covering every item in the legend above (for complete programs, s
 
 ### 1. Fast Bulk Upload (`DmaPipe`)
 
-A single giant copy leaves the GPU waiting. `DmaPipe` splits big uploads (tens of MiB+) into chunks so the CPU prepares chunk `N+1` while chunk `N` travels over PCIe (timeline steps must strictly increase):
+A single giant copy leaves the GPU waiting. `DmaPipe` splits big uploads (tens of MiB+) into chunks so the CPU prepares chunk `N+1` while chunk `N` travels over PCIe, and returns a `vkrt::Ticket` when started:
 
 ```cpp
 vkstream::DmaPipe pipe{dev};
-const std::uint64_t steps = pipe.required_steps(host_blob.size(), vram_dst);
-const std::uint64_t first = dev.transfer_step() + 1ULL;
-const std::uint64_t last  = first + steps - 1ULL;
-if (pipe.stream_async(host_blob, vram_dst, first, last)) {
-    dev.wait_transfer_on_gpu(last); // Next compute launch waits on GPU; CPU keeps going
+if (const vkrt::Ticket uploaded = pipe.stream_async(host_blob, vram_dst)) {
+    dev.wait_device(uploaded); // Next compute launch waits on GPU; CPU keeps going
 }
 ```
 

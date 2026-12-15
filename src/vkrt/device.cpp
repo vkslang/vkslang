@@ -84,19 +84,24 @@ void record_transfer_compute_barrier(vk::raii::CommandBuffer& cmd) noexcept {
     cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &mem_barrier});
 }
 
-// Records a compute memory barrier (optionally synchronizing subsequent vkCmdDispatchIndirect reads).
-void record_compute_barrier(vk::raii::CommandBuffer& cmd, bool include_indirect = false) noexcept {
-    vk::PipelineStageFlags2 dst_stage = vk::PipelineStageFlagBits2::eComputeShader;
-    vk::AccessFlags2 dst_access = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
-    if (include_indirect) {
-        dst_stage |= vk::PipelineStageFlagBits2::eDrawIndirect;
-        dst_access |= vk::AccessFlagBits2::eIndirectCommandRead;
-    }
+// Records a compute memory barrier between dispatches in the same batch.
+void record_compute_barrier(vk::raii::CommandBuffer& cmd) noexcept {
     const vk::MemoryBarrier2 mem_barrier{
         .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
         .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
-        .dstStageMask = dst_stage,
-        .dstAccessMask = dst_access,
+        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+    };
+    cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &mem_barrier});
+}
+
+// Makes prior compute/transfer writes in the active batch visible to vkCmdDispatchIndirect.
+void record_indirect_read_barrier(vk::raii::CommandBuffer& cmd) noexcept {
+    const vk::MemoryBarrier2 mem_barrier{
+        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer,
+        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect,
+        .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead,
     };
     cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &mem_barrier});
 }
@@ -169,6 +174,13 @@ void release_async_lane(DeviceImpl& dev, std::uint32_t lane_id) noexcept {
     return dev.async_lanes[lane_id - 1u].get();
 }
 
+// Resolves any Ticket lane ID (compute default/pooled or transfer) to its Vulkan timeline semaphore.
+[[nodiscard]] vk::Semaphore resolve_timeline(DeviceImpl& dev, std::uint32_t lane_id) noexcept {
+    if (lane_id == Ticket::kTransferLane) return *dev.transfer_timeline;
+    LaneImpl* lane = resolve_lane(dev, lane_id);
+    return lane != nullptr ? *lane->timeline : vk::Semaphore{};
+}
+
 // Adds (or merges) a GPU-side timeline semaphore wait onto lane's next submission.
 void add_pending_wait(LaneImpl& lane, vk::Semaphore sem, std::uint64_t val) noexcept {
     if (sem == vk::Semaphore{} || val == 0ULL) return;
@@ -213,7 +225,7 @@ void finish_recording(DeviceImpl& dev, LaneImpl& lane, bool single_shot, Dispatc
     if (!single_shot) {
         const bool want_prof = (&lane == &dev.default_lane && dev.profiler != nullptr);
         if (opts.barrier_after || want_prof) {
-            record_compute_barrier(lane.cmds[lane.cmd_idx], opts.include_indirect);
+            record_compute_barrier(lane.cmds[lane.cmd_idx]);
         }
         return;
     }
@@ -467,47 +479,44 @@ void copy_lane(DeviceImpl& dev, LaneImpl& lane, std::span<const TransferCopy> co
     (void)submit_compute_and_wait(dev, lane);
 }
 
-// Signals transfer_timeline from the host so waiters never hang on empty or failed async transfers.
-void signal_transfer_from_host(DeviceImpl& dev, std::uint64_t timeline_step) noexcept {
-    try {
-        dev.device.signalSemaphore({.semaphore = *dev.transfer_timeline, .value = timeline_step});
-    } catch (...) {
-    }
-    dev.highest_transfer_step.store(timeline_step);
-}
-
-// Records and submits one transfer-queue command buffer containing all non-empty copies.
+// Submits one transfer-queue batch (or a signal-only submission when copies are empty).
 void submit_transfer_batch(DeviceImpl& dev, std::span<const TransferCopy> copies,
-                           std::uint64_t next_chunk, std::uint64_t wait_compute_step,
+                           std::uint64_t next_chunk, Ticket wait_after,
                            std::uint64_t timeline_step) {
-    const std::size_t cmd_slot = static_cast<std::size_t>(next_chunk % DeviceImpl::kTransferCmdCount);
-    vk::raii::CommandBuffer& xfer_cmd = dev.transfer_cmds[cmd_slot];
-    xfer_cmd.reset();
-    xfer_cmd.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-    for (const TransferCopy& copy : copies) {
-        if (copy.src.empty() || copy.dst.empty()) continue;
-        const std::size_t len = std::min(copy.src.bytes, copy.dst.bytes);
-        const vk::BufferCopy region{.srcOffset = copy.src.offset, .dstOffset = copy.dst.offset, .size = len};
-        xfer_cmd.copyBuffer(*copy.src.impl->buffer, *copy.dst.impl->buffer, region);
+    vk::CommandBufferSubmitInfo cmd_sub{};
+    if (next_chunk > 0ULL) {
+        const std::size_t cmd_slot = static_cast<std::size_t>(next_chunk % DeviceImpl::kTransferCmdCount);
+        vk::raii::CommandBuffer& xfer_cmd = dev.transfer_cmds[cmd_slot];
+        xfer_cmd.reset();
+        xfer_cmd.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        for (const TransferCopy& copy : copies) {
+            if (copy.src.empty() || copy.dst.empty()) continue;
+            const std::size_t len = std::min(copy.src.bytes, copy.dst.bytes);
+            const vk::BufferCopy region{.srcOffset = copy.src.offset, .dstOffset = copy.dst.offset, .size = len};
+            xfer_cmd.copyBuffer(*copy.src.impl->buffer, *copy.dst.impl->buffer, region);
+        }
+        xfer_cmd.end();
+        cmd_sub = vk::CommandBufferSubmitInfo{.commandBuffer = *xfer_cmd};
     }
-    xfer_cmd.end();
 
-    const vk::CommandBufferSubmitInfo cmd_sub{.commandBuffer = *xfer_cmd};
-    const vk::SemaphoreSubmitInfo wait_comp{
-        .semaphore = *dev.default_lane.timeline,
-        .value = wait_compute_step,
+    const vk::Semaphore wait_sem = (wait_after && wait_after.lane_id != Ticket::kTransferLane)
+                                       ? resolve_timeline(dev, wait_after.lane_id)
+                                       : vk::Semaphore{};
+    const vk::SemaphoreSubmitInfo wait_sub{
+        .semaphore = wait_sem,
+        .value = wait_after.step,
         .stageMask = vk::PipelineStageFlagBits2::eAllTransfer,
     };
     const std::array<vk::SemaphoreSubmitInfo, 2> sigs{{
-        {.semaphore = *dev.chunk_timeline, .value = next_chunk, .stageMask = vk::PipelineStageFlagBits2::eAllTransfer},
         {.semaphore = *dev.transfer_timeline, .value = timeline_step, .stageMask = vk::PipelineStageFlagBits2::eAllTransfer},
+        {.semaphore = *dev.chunk_timeline, .value = next_chunk, .stageMask = vk::PipelineStageFlagBits2::eAllTransfer},
     }};
     const vk::SubmitInfo2 submit{
-        .waitSemaphoreInfoCount = (wait_compute_step > 0) ? 1u : 0u,
-        .pWaitSemaphoreInfos = &wait_comp,
-        .commandBufferInfoCount = 1,
+        .waitSemaphoreInfoCount = (wait_sem != vk::Semaphore{}) ? 1u : 0u,
+        .pWaitSemaphoreInfos = &wait_sub,
+        .commandBufferInfoCount = (next_chunk > 0ULL) ? 1u : 0u,
         .pCommandBufferInfos = &cmd_sub,
-        .signalSemaphoreInfoCount = 2u,
+        .signalSemaphoreInfoCount = (next_chunk > 0ULL) ? 2u : 1u,
         .pSignalSemaphoreInfos = sigs.data(),
     };
     if (dev.transfer_queue_shared) {
@@ -516,7 +525,7 @@ void submit_transfer_batch(DeviceImpl& dev, std::span<const TransferCopy> copies
     } else {
         dev.transfer_queue.submit2(submit);
     }
-    dev.chunk_step = next_chunk;
+    if (next_chunk > 0ULL) dev.chunk_step = next_chunk;
 }
 
 // Initializes a Vulkan 1.3 physical device with BDA, 8/16-bit storage, scalar layout, and timeline semaphores.
@@ -769,13 +778,17 @@ void dispatch_raw_lane(ComputeDevice& dev, LaneImpl* lane, std::uint32_t slot, c
         cmd.pushConstants<std::byte>(*pipe->layout, vk::ShaderStageFlagBits::eCompute, 0,
                                      vk::ArrayProxy<const std::byte>{push.size, push.data.data()});
     }
-    if (!indirect_slice.empty()) cmd.dispatchIndirect(*indirect_slice.impl->buffer, indirect_slice.offset);
-    else cmd.dispatch(grid.x, grid.y, grid.z);
+    if (!indirect_slice.empty()) {
+        if (!single_shot) record_indirect_read_barrier(cmd);
+        cmd.dispatchIndirect(*indirect_slice.impl->buffer, indirect_slice.offset);
+    } else {
+        cmd.dispatch(grid.x, grid.y, grid.z);
+    }
     if (use_prof) impl->profiler->on_dispatch_end(cmd);
     finish_recording(*impl, *lane, single_shot, opts);
 }
 
-// Untyped low-level dispatch hook called by ComputeDevice::launch and launch_indirect.
+// Untyped low-level dispatch hook called by ComputeDevice::launch (Grid and GpuGrid).
 void dispatch_raw(ComputeDevice& dev, std::uint32_t slot, const ScalarPush& push,
                   Grid grid, BufferSlice indirect_slice, DispatchOpts opts) noexcept {
     DeviceImpl* impl = dev.impl();
@@ -999,9 +1012,10 @@ bool ComputeDevice::is_batching() const noexcept {
     return _impl && _impl->default_lane.recording_batch;
 }
 
-// Submits the active compute batch asynchronously without waiting and returns its timeline step.
-std::uint64_t ComputeDevice::submit_batch_async() noexcept {
-    return _impl ? submit_compute_async_impl(*_impl, _impl->default_lane) : 0ULL;
+// Submits the active compute batch asynchronously without waiting and returns its Ticket.
+Ticket ComputeDevice::submit_batch_async() noexcept {
+    if (!_impl) return {};
+    return Ticket{0u, submit_compute_async_impl(*_impl, _impl->default_lane)};
 }
 
 // Submits all recorded compute dispatches to the GPU queue and waits for completion.
@@ -1011,21 +1025,21 @@ void ComputeDevice::flush_batch() noexcept {
 }
 
 // Submits any open batch (synchronously when wait=true) and immediately reopens a fresh batch.
-std::uint64_t ComputeDevice::split_batch(bool wait) noexcept {
-    if (!_impl) return 0ULL;
+Ticket ComputeDevice::split_batch(bool wait) noexcept {
+    if (!_impl) return {};
     LaneImpl& lane = _impl->default_lane;
     if (!lane.recording_batch) {
         if (wait && lane.in_flight) flush_batch();
-        return compute_step();
+        return Ticket{0u, lane.step.load(std::memory_order_acquire)};
     }
     if (wait) {
         flush_batch();
         begin_batch();
-        return compute_step();
+        return Ticket{0u, lane.step.load(std::memory_order_acquire)};
     }
-    const std::uint64_t step = submit_batch_async();
+    const Ticket ticket = submit_batch_async();
     begin_batch();
-    return step;
+    return ticket;
 }
 
 // Returns the device's lazy default ScratchArena (allocates/grows to at least min_bytes when idle).
@@ -1044,29 +1058,21 @@ ScratchArena& ComputeDevice::default_arena(std::size_t min_bytes) noexcept {
     return lane.default_arena;
 }
 
-// Returns the highest compute timeline step submitted so far on this device.
-std::uint64_t ComputeDevice::compute_step() const noexcept {
-    return _impl ? _impl->default_lane.step.load(std::memory_order_acquire) : 0ULL;
-}
-
-// Returns the highest transfer timeline step submitted so far on this device.
-std::uint64_t ComputeDevice::transfer_step() const noexcept {
-    return _impl ? _impl->highest_transfer_step.load(std::memory_order_acquire) : 0ULL;
-}
-
-// Blocks the calling thread until compute_timeline reaches timeline_step.
-void ComputeDevice::wait_compute(std::uint64_t timeline_step) noexcept {
-    if (_impl) wait_semaphore_value(*_impl, *_impl->default_lane.timeline, timeline_step);
-}
-
 // Blocks the calling thread until the GPU finishes the submission identified by ticket.
-void ComputeDevice::wait(Ticket ticket) noexcept {
-    if (!_impl || ticket.step == 0ULL) return;
-    LaneImpl* lane = resolve_lane(*_impl, ticket.lane_id);
-    if (lane != nullptr) wait_semaphore_value(*_impl, *lane->timeline, ticket.step);
+void ComputeDevice::wait_host(Ticket ticket) noexcept {
+    if (!_impl || !ticket) return;
+    const vk::Semaphore sem = resolve_timeline(*_impl, ticket.lane_id);
+    if (sem != vk::Semaphore{}) wait_semaphore_value(*_impl, sem, ticket.step);
 }
 
-// Blocks the calling thread until the default lane and all pooled async lanes have completed on the GPU.
+// Orders the next default-lane compute submission behind ticket on the GPU without blocking the CPU.
+void ComputeDevice::wait_device(Ticket ticket) noexcept {
+    if (!_impl || !ticket || ticket.lane_id == 0u) return;
+    const vk::Semaphore sem = resolve_timeline(*_impl, ticket.lane_id);
+    if (sem != vk::Semaphore{}) add_pending_wait(_impl->default_lane, sem, ticket.step);
+}
+
+// Blocks the calling thread until all compute lanes and async transfers have completed on the GPU.
 void ComputeDevice::wait_all() noexcept {
     if (!_impl) return;
     flush_batch();
@@ -1078,6 +1084,8 @@ void ComputeDevice::wait_all() noexcept {
             wait_semaphore_value(*_impl, *lane->timeline, lane->step.load(std::memory_order_acquire));
         }
     }
+    wait_semaphore_value(*_impl, *_impl->transfer_timeline,
+                         _impl->highest_transfer_step.load(std::memory_order_acquire));
 }
 
 // Fills a 4-byte-aligned GPU buffer slice with a 32-bit pattern inside the active batch.
@@ -1098,45 +1106,34 @@ void ComputeDevice::copy(std::span<const TransferCopy> copies, bool barrier_afte
     copy_lane(*_impl, _impl->default_lane, copies, barrier_after, barrier_before);
 }
 
-// Submits a batch of async transfer-queue copies signaling timeline_step (waiting on optional compute step).
-bool ComputeDevice::transfer_async(std::span<const TransferCopy> copies,
-                                   std::uint64_t timeline_step,
-                                   std::uint64_t wait_compute_step) noexcept {
-    if (!_impl) return false;
-    assert(timeline_step > _impl->highest_transfer_step.load() && "Timeline steps must strictly increase");
+// Submits a batch of async transfer-queue copies (optionally waiting on wait_after) and returns a Ticket.
+Ticket ComputeDevice::transfer_async(std::span<const TransferCopy> copies, Ticket wait_after) noexcept {
+    if (!_impl) return {};
+    std::scoped_lock lock{_impl->transfer_mutex};
+    const std::uint64_t step = _impl->highest_transfer_step.load(std::memory_order_relaxed) + 1ULL;
 
     bool any_non_empty = false;
     for (const TransferCopy& c : copies) {
-        if (c.src.empty() || c.dst.empty()) continue;
-        any_non_empty = true;
-    }
-    if (!any_non_empty) {
-        signal_transfer_from_host(*_impl, timeline_step);
-        return true;
+        if (!c.src.empty() && !c.dst.empty()) {
+            any_non_empty = true;
+            break;
+        }
     }
 
     try {
-        const std::uint64_t next_chunk = _impl->chunk_step + 1ULL;
-        if (next_chunk > DeviceImpl::kTransferCmdCount) {
-            wait_semaphore_value(*_impl, *_impl->chunk_timeline, next_chunk - DeviceImpl::kTransferCmdCount);
+        std::uint64_t next_chunk = 0ULL;
+        if (any_non_empty) {
+            next_chunk = _impl->chunk_step + 1ULL;
+            if (next_chunk > DeviceImpl::kTransferCmdCount) {
+                wait_semaphore_value(*_impl, *_impl->chunk_timeline, next_chunk - DeviceImpl::kTransferCmdCount);
+            }
         }
-        submit_transfer_batch(*_impl, copies, next_chunk, wait_compute_step, timeline_step);
-        _impl->highest_transfer_step.store(timeline_step);
-        return true;
+        submit_transfer_batch(*_impl, copies, next_chunk, wait_after, step);
+        _impl->highest_transfer_step.store(step, std::memory_order_release);
+        return Ticket{Ticket::kTransferLane, step};
     } catch (...) {
-        signal_transfer_from_host(*_impl, timeline_step);
-        return false;
+        return {};
     }
-}
-
-// Blocks the calling thread until transfer_timeline reaches timeline_step.
-void ComputeDevice::wait_transfer(std::uint64_t timeline_step) noexcept {
-    if (_impl) wait_semaphore_value(*_impl, *_impl->transfer_timeline, timeline_step);
-}
-
-// Makes the next compute submission wait on the GPU until timeline_step has completed on the transfer queue.
-void ComputeDevice::wait_transfer_on_gpu(std::uint64_t timeline_step) noexcept {
-    if (_impl) add_pending_wait(_impl->default_lane, *_impl->transfer_timeline, timeline_step);
 }
 
 // Acquires a free pooled async lane, opens a recording batch, and sizes its ring-arena slot.
@@ -1189,20 +1186,11 @@ void ScopedBatchAsync::copy(std::span<const TransferCopy> copies, bool barrier_a
 }
 
 // Orders this batch's GPU submission behind a previously submitted Ticket without blocking the CPU.
-void ScopedBatchAsync::wait_on_gpu(Ticket ticket) noexcept {
+void ScopedBatchAsync::wait_device(Ticket ticket) noexcept {
     DeviceImpl* impl = _dev.impl();
-    if (!impl || _lane == nullptr || ticket.step == 0ULL) return;
-    LaneImpl* producer = resolve_lane(*impl, ticket.lane_id);
-    if (producer != nullptr && producer != _lane) {
-        add_pending_wait(*_lane, *producer->timeline, ticket.step);
-    }
-}
-
-// Orders this batch's GPU submission behind an async transfer timeline step without blocking the CPU.
-void ScopedBatchAsync::wait_transfer_on_gpu(std::uint64_t transfer_step) noexcept {
-    DeviceImpl* impl = _dev.impl();
-    if (!impl || _lane == nullptr) return;
-    add_pending_wait(*_lane, *impl->transfer_timeline, transfer_step);
+    if (!impl || _lane == nullptr || !ticket || ticket.lane_id == _lane_id) return;
+    const vk::Semaphore sem = resolve_timeline(*impl, ticket.lane_id);
+    if (sem != vk::Semaphore{}) add_pending_wait(*_lane, sem, ticket.step);
 }
 
 // Submits recorded commands asynchronously, returns the lane to the pool, and returns its Ticket.
