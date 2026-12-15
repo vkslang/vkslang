@@ -1,23 +1,23 @@
 # `vkslang`
 
-**CUDA style C++23 GPU compute on Vulkan 1.3 and Slang with zero Vulkan boilerplate.**
+**CUDA-style type safety on Vulkan 1.3 and Slang in C++23, with zero descriptor sets or manual host/shader struct mirroring.**
 
-`vkslang` lets you write GPU compute shaders in [Slang](https://shader-slang.org/) and run them from clean C++23 on NVIDIA, AMD, and Intel GPUs. You do not need descriptor sets, manual push constant offsets, or `<vulkan/...>` headers in your app code.
+`vkslang` lets you write GPU compute shaders in [Slang](https://shader-slang.org/) and launch them from plain C++23 on NVIDIA, AMD, and Intel GPUs. You do not write descriptor sets, manual push constant offsets, or `<vulkan/...>` headers in app code: `spv_header_gen` reflects Slang `uniform` structs from SPIR-V into C++23 structs with compile-time `offsetof` and `static_assert` layout checks, so ABI mismatches fail the C++ build instead of failing silently on the GPU.
 
 **Documentation:**
-* [`vkrt`](docs/vkrt.md) — Scope, public type legend, and advanced compute/DMA snippets ([full demo](examples/vkrt_demo/demo.cpp))
-* [`vkstream`](docs/vkstream.md) — Scope, public type legend, and streaming/tiling snippets ([full demo](examples/vkstream_demo/demo.cpp))
+* [`vkrt`](docs/vkrt.md): Scope, public type legend, and advanced compute/DMA snippets ([full demo](examples/vkrt_demo/demo.cpp))
+* [`vkstream`](docs/vkstream.md): Scope, public type legend, and streaming/tiling snippets ([full demo](examples/vkstream_demo/demo.cpp))
 
 ## What `vkslang` Does
 
-* **Portable GPU compute:** Run fast compute shaders on NVIDIA, AMD, and Intel Vulkan 1.3 GPUs (ML inference, linear algebra, simulations, signal processing) without CUDA lock-in.
-* **Type-safe shader launches:** Write `0..N` `uniform` structs in Slang (up to 160 bytes). At build time, `spv_header_gen` reads the compiled shader and generates matching C++23 structs (`<Struct>_t`), a `<Kernel>Args` struct, layout checks, and a ready-to-use `Kernel` object.
-* **Fast hot paths:** Uses 64-bit GPU pointers directly, `ScratchArena` for instant temporary GPU memory, and `Batch` to send many GPU commands in one go.
+* **Portable GPU compute:** Run fast compute shaders on NVIDIA, AMD, and Intel Vulkan 1.3 GPUs (ML inference, linear algebra, simulations, signal processing) without CUDA/HIP lock-in.
+* **Compile-time ABI contract:** Write `0..N` `uniform` structs in Slang (up to 160 bytes). At build time, `spv_header_gen` reads the compiled SPIR-V and generates matching C++23 structs (`<Struct>_t`), a `<Kernel>Args` struct, `offsetof`/`kPushBytes` assertions, and a ready-to-use `Kernel` object (`kKernel.launch(dev, grid, args)`).
+* **Zero descriptor boilerplate:** Uses 64-bit GPU pointers (Buffer Device Address) and push constants directly, `ScratchArena` for instant temporary GPU memory, and `Batch` to submit many dispatches at once.
 * **Data larger than VRAM:** `vkstream` adds background CPU-to-GPU streaming, automatic VRAM caching (LRU / PingPong / LFU), tensor tiling, and multi-GPU work sharing.
 
 ## Quick Examples
 
-**1. Shader (`demo.slang`) + Easy Mode (`vkrt::eval`):** best for quick tests — automatically uploads CPU vectors and downloads the result:
+**1. Shader (`demo.slang`) + Easy Mode (`vkrt::eval`):** best for quick tests; automatically uploads CPU vectors and downloads the result:
 ```slang
 public struct DemoAxpbyIn  { public float* a; public float* b; public float2 alpha_beta; };
 public struct DemoAxpbyOut { public DeviceView<float> dst; };
@@ -175,8 +175,6 @@ gemm_f64_t16.hpp
 ```
 
 For a one-off axis, `SPECIALIZE "float=>f32|double=>f64" "8=>t8|16=>t16"` has the same meaning. `|` separates alternatives inside one generic parameter; separate arguments represent different generic parameters.
-
-Naming changed in the CMake API: use `NAME` instead of `PREFIX`, `SPECIALIZE` instead of `ARGS`, `add_specialization_set` instead of `add_format`, `COLLECTION_HEADER` instead of `TABLE`, and `<name>.hpp` instead of `<name>_spv.hpp`.
 
 Slang shader compilations run in a dedicated `vkslang_compile` CMake job pool (active with Ninja). Set `VKSLANG_MAX_BUILD_JOBS` before loading vkslang to cap concurrent `slangc` invocations:
 
