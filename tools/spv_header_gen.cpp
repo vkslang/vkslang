@@ -18,6 +18,7 @@ inline constexpr std::uint16_t kOpName                   = 5u;
 inline constexpr std::uint16_t kOpMemberName             = 6u;
 inline constexpr std::uint16_t kOpEntryPoint             = 15u;
 inline constexpr std::uint16_t kOpExecutionMode          = 16u;
+inline constexpr std::uint16_t kOpTypeBool               = 20u;
 inline constexpr std::uint16_t kOpTypeInt                = 21u;
 inline constexpr std::uint16_t kOpTypeFloat              = 22u;
 inline constexpr std::uint16_t kOpTypeVector             = 23u;
@@ -57,6 +58,7 @@ using UniqueFile = std::unique_ptr<std::FILE, FileCloser>;
 
 enum class SpvKind : std::uint8_t {
     Unknown = 0,
+    Bool,
     Int,
     Float,
     Vector,
@@ -524,6 +526,11 @@ private:
                 }
                 return true;
             }
+            case kOpTypeBool: {
+                if (inst.size() < 2u || inst[1] >= bound) return false;
+                _types[inst[1]].kind = SpvKind::Bool;
+                return true;
+            }
             case kOpTypeInt: {
                 if (inst.size() < 4u || inst[1] >= bound) return false;
                 _types[inst[1]].kind = SpvKind::Int;
@@ -773,8 +780,31 @@ private:
 
         // 3. General user-defined Slang struct: resolve all member types first (topological order).
         std::vector<ResolvedType> m_types(node.members.size());
+        const std::string struct_label = base.empty() ? ("SlangStruct" + std::to_string(type_id)) : base;
         for (std::size_t idx = 0u; idx < node.members.size(); ++idx) {
-            if (!resolve_type(node.members[idx].type_id, m_types[idx], silent)) return false;
+            const SpvMemberMeta& mem = node.members[idx];
+            const std::string field_label = mem.name.empty() ? ("field_" + std::to_string(idx)) : mem.name;
+            if (!silent && mem.type_id < _types.size() && _types[mem.type_id].kind == SpvKind::Bool) {
+                std::fprintf(stderr,
+                             "spv_header_gen: Unsupported bool field %s::%s in push-constant struct (use uint instead)\n",
+                             struct_label.c_str(), field_label.c_str());
+                return false;
+            }
+            if (!resolve_type(mem.type_id, m_types[idx], silent)) {
+                if (!silent) {
+                    std::fprintf(stderr,
+                                 "spv_header_gen: Unsupported field type in push-constant struct %s::%s\n",
+                                 struct_label.c_str(), field_label.c_str());
+                }
+                return false;
+            }
+            if (!silent && m_types[idx].scalar_bytes < 4u) {
+                std::fprintf(stderr,
+                             "spv_header_gen: Sub-32-bit field %s::%s (%u B) is not allowed in push-constant structs "
+                             "(use 32-bit types such as uint/int/float)\n",
+                             struct_label.c_str(), field_label.c_str(), m_types[idx].scalar_bytes);
+                return false;
+            }
         }
 
         std::string spec_suffix{};
