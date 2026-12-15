@@ -67,7 +67,6 @@ struct LaneImpl {
 };
 
 struct DeviceImpl {
-    static constexpr std::size_t kComputeCmdCount = LaneImpl::kCmdCount;
     static constexpr std::size_t kTransferCmdCount = 16;
     static constexpr std::size_t kKernelLutSize = 512;
     static constexpr std::size_t kMaxAsyncLanes = 64;
@@ -109,9 +108,9 @@ struct DeviceImpl {
     std::array<vk::raii::CommandBuffer, kTransferCmdCount> transfer_cmds{
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    std::array<std::uint64_t, kTransferCmdCount> transfer_cmd_step{};
+    std::size_t transfer_cmd_idx = 0;
     vk::raii::Semaphore transfer_timeline{nullptr};
-    vk::raii::Semaphore chunk_timeline{nullptr};
-    std::uint64_t chunk_step = 0;
     std::atomic<std::uint64_t> highest_transfer_step{0};
 
     BufferImpl sync_staging{};
