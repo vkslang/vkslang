@@ -34,6 +34,8 @@ using AdviseFn = void (*)(UnitId id, std::span<const std::byte> bytes, void* ctx
 
 struct StreamCacheConfig {
     EvictionPolicy policy = EvictionPolicy::Lru;
+    std::uint32_t slots = 0u;
+    std::size_t slot_bytes = 0u;
     std::size_t max_slab_bytes = kMaxSlabBytes;
     std::uint32_t lazy_submit_min_slots = 16u;
     std::uint32_t lfu_decay_interval = kDefaultLfuDecayInterval;
@@ -141,7 +143,6 @@ private:
     std::size_t _staged_bytes = 0u;
 };
 
-class SlotGuard;
 class ScopedExpansion;
 
 // Slabbed VRAM cache with O(1) UnitId lookup, LRU/Ping-Pong eviction, and pipelined async DMA prefetch.
@@ -149,7 +150,7 @@ class StreamCache final {
 public:
     StreamCache() noexcept = default;
     StreamCache(vkrt::ComputeDevice& dev,
-                std::vector<std::span<const std::byte>> units,
+                std::span<const std::span<const std::byte>> units,
                 const StreamCacheConfig& cfg = {},
                 const HostStagingPool* pinned = nullptr) noexcept;
     ~StreamCache() noexcept;
@@ -161,7 +162,7 @@ public:
 
     // Initializes the cache for unit byte spans and optional pre-staged pinned host pool.
     void init(vkrt::ComputeDevice& dev,
-              std::vector<std::span<const std::byte>> units,
+              std::span<const std::span<const std::byte>> units,
               const StreamCacheConfig& cfg = {},
               const HostStagingPool* pinned = nullptr) noexcept;
 
@@ -204,13 +205,6 @@ public:
                  UnitId explicit_next = kInvalidUnit,
                  bool prefetch_next = true,
                  bool allow_lazy_submit = true) noexcept;
-
-    // Acquires id and returns a non-movable RAII guard that releases it on scope exit.
-    [[nodiscard]] SlotGuard acquire_guard(UnitId id,
-                                          SlotClass cls = SlotClass::General,
-                                          UnitId next = kInvalidUnit,
-                                          bool hold_lock = false,
-                                          bool prefetch_next = true) noexcept;
 
     // Returns true when an LRU General pool is large enough to hold active_misses simultaneously.
     [[nodiscard]] bool can_batch_general(std::size_t active_misses) const noexcept;
@@ -312,6 +306,7 @@ public:
     SlotGuard(SlotGuard&&) = delete;
     SlotGuard& operator=(SlotGuard&&) = delete;
 
+    [[nodiscard]] explicit operator bool() const noexcept { return _addr != 0u; }
     [[nodiscard]] std::uint64_t addr() const noexcept { return _addr; }
 
     template <typename T>

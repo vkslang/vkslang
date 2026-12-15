@@ -104,6 +104,17 @@ struct HostView {
     constexpr HostView(T* ptr, Dims... dims) noexcept
         : data(ptr), shape{static_cast<std::uint32_t>(dims)...} {}
 
+    template <typename R, std::convertible_to<std::uint32_t>... Dims>
+        requires (sizeof...(Dims) == Rank &&
+                  std::ranges::contiguous_range<R> &&
+                  std::ranges::sized_range<R> &&
+                  std::ranges::borrowed_range<R> &&
+                  std::is_convertible_v<std::remove_pointer_t<decltype(std::ranges::data(std::declval<R&>()))>(*)[], T(*)[]>)
+    constexpr HostView(R&& range, Dims... dims) noexcept
+        : data(std::ranges::data(range)), shape{static_cast<std::uint32_t>(dims)...} {
+        assert(std::ranges::size(range) >= size() && "HostView range smaller than shape");
+    }
+
     constexpr operator HostView<const T, Rank>() const noexcept
         requires (!std::is_const_v<T>)
     {
@@ -142,6 +153,11 @@ struct HostView {
 
 template <typename T, std::convertible_to<std::uint32_t>... Dims>
 HostView(T*, Dims...) -> HostView<T, sizeof...(Dims)>;
+
+template <typename R, std::convertible_to<std::uint32_t>... Dims>
+    requires (std::ranges::contiguous_range<R> && std::ranges::sized_range<R> && std::ranges::borrowed_range<R>)
+HostView(R&&, Dims...)
+    -> HostView<std::remove_pointer_t<decltype(std::ranges::data(std::declval<R&>()))>, sizeof...(Dims)>;
 
 // N-dimensional row-major GPU view matching Slang DeviceView<T, Rank> (8 + 4*Rank B scalar layout).
 template <typename T = float, std::size_t Rank = 1u>

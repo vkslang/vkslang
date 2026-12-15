@@ -89,10 +89,10 @@ void HostStagingPool::clear() noexcept {
 
 // Constructs and initializes the cache for unit byte spans and optional pre-staged pinned host pool.
 StreamCache::StreamCache(vkrt::ComputeDevice& dev,
-                         std::vector<std::span<const std::byte>> units,
+                         std::span<const std::span<const std::byte>> units,
                          const StreamCacheConfig& cfg,
                          const HostStagingPool* pinned) noexcept {
-    init(dev, std::move(units), cfg, pinned);
+    init(dev, units, cfg, pinned);
 }
 
 // Joins any in-flight prefetch worker before releasing VRAM slabs and DMA staging buffers.
@@ -103,14 +103,14 @@ StreamCache::~StreamCache() noexcept {
 
 // Initializes the cache for unit byte spans and optional pre-staged pinned host pool.
 void StreamCache::init(vkrt::ComputeDevice& dev,
-                       std::vector<std::span<const std::byte>> units,
+                       std::span<const std::span<const std::byte>> units,
                        const StreamCacheConfig& cfg,
                        const HostStagingPool* pinned) noexcept {
     join_prefetch();
     _dev = &dev;
     _cfg = cfg;
     _pinned = pinned;
-    _units = std::move(units);
+    _units.assign(units.begin(), units.end());
     _unit_to_slot.assign(_units.size(), UINT32_MAX);
     _unit_freq.assign(_units.size(), 0u);
     _pipe.init(dev);
@@ -129,6 +129,9 @@ void StreamCache::init(vkrt::ComputeDevice& dev,
     _bytes_streamed = 0u;
     _job_units.fill(kInvalidUnit);
     _job_slots.fill(UINT32_MAX);
+    if (_cfg.slots > 0u && _cfg.slot_bytes > 0u) {
+        (void)add_slab_slots(_cfg.slots, _cfg.slot_bytes, SlotClass::General);
+    }
 }
 
 // Returns the 64-bit GPU BDA for slot_idx.
@@ -628,12 +631,6 @@ void StreamCache::release(UnitId id, UnitId explicit_next, bool prefetch_next, b
         const std::array<std::pair<std::uint32_t, UnitId>, 1> req{{{dst_s, next}}};
         launch_batch(req, fast_lru);
     }
-}
-
-// Acquires id and returns a non-movable RAII guard that releases it on scope exit.
-SlotGuard StreamCache::acquire_guard(UnitId id, SlotClass cls, UnitId next,
-                                     bool hold_lock, bool prefetch_next) noexcept {
-    return SlotGuard{*this, id, cls, next, hold_lock, prefetch_next};
 }
 
 // Returns true when an LRU/LFU General pool is large enough to hold active_misses simultaneously.

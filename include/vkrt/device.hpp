@@ -5,6 +5,7 @@
 #include <vkrt/kernel.hpp>
 
 #include <bit>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -252,6 +253,14 @@ public:
         requires std::is_trivially_copyable_v<T>
     [[nodiscard]] Buffer<T> alloc(std::size_t count) noexcept {
         return Buffer<T>{alloc_raw(count * sizeof(T))};
+    }
+
+    // Allocates a typed device-local GPU buffer sized by any shape providing .elems() (e.g. Tile2D).
+    template <typename T, typename Shape>
+        requires std::is_trivially_copyable_v<T> &&
+                 requires(const Shape& s) { { s.elems() } -> std::convertible_to<std::size_t>; }
+    [[nodiscard]] Buffer<T> alloc(const Shape& shape) noexcept {
+        return alloc<T>(static_cast<std::size_t>(shape.elems()));
     }
 
     // Allocates a typed device-local GPU buffer of count 4-byte elements and fills them with init.

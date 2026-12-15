@@ -59,28 +59,42 @@ vkrt::Buffer<float> gpu_out = dev.alloc<float>(count);
     vkrt::ScopedBatch guard = dev.scoped_batch();
     vkrt::ArenaView<float> tmp = guard.alloc<float>(count, 0.0f); // Instant temporary GPU array
 
-    DemoAxpbyArgs args{};
-    args.input  = {.a = gpu_a, .b = gpu_b, .alpha_beta = {2.5f, -0.75f}};
-    args.output = {.dst = tmp};
-    kDemoAxpby.launch(dev, grid, args);
+    kDemoAxpby.launch(dev, grid,
+                      {.a = gpu_a, .b = gpu_b, .alpha_beta = {2.5f, -0.75f}},
+                      {.dst = tmp});
     dev.copy(tmp, gpu_out);
 } // Runs the batch, waits for the GPU, and frees `tmp` in 0 ns
 ```
 
-**3. Data Larger Than VRAM (`vkstream::StreamCache` + `SlotGuard`):** keep 8 blocks in CPU RAM and automatically swap them through 4 VRAM cache slots ([full demo](examples/vkstream_demo/demo.cpp)):
+**3. Tensor Larger Than VRAM (`vkstream::stream_inout`):** automatically slice a 3D tensor to fit a VRAM budget (pass a `std::vector<vkrt::ComputeDevice>` to split across multiple GPUs):
 
 ```cpp
 #include <vkstream/vkstream.hpp>
 
-vkstream::StreamCache cache;
-cache.init(dev, block_views, {.policy = vkstream::EvictionPolicy::Lru}); // Keep recently used blocks
-(void)cache.add_slab_slots(4u, block_bytes, vkstream::SlotClass::General);
+vkrt::HostView in_3d{host_in, slices, rows, cols};
+vkrt::HostView out_3d{host_out, slices, rows, cols};
+
+(void)vkstream::stream_inout(dev, in_3d, out_3d, vram_budget, [&](auto in, auto out) noexcept {
+    kMyKernel.launch(dev, kMyKernel.workgroups(in.size()), {.src = in}, {.dst = out});
+});
+```
+
+**4. VRAM Block Cache (`vkstream::StreamCache` + `SlotGuard`):** keep blocks in CPU RAM and swap them through fixed VRAM cache slots ([full demo](examples/vkstream_demo/demo.cpp)):
+
+```cpp
+#include <vkstream/vkstream.hpp>
+
+vkstream::StreamCache cache{dev, block_views, {
+    .policy = vkstream::EvictionPolicy::Lru,
+    .slots = 4u,
+    .slot_bytes = block_bytes,
+}};
 
 cache.begin_step();
 for (vkstream::UnitId id : access_order) {
     // Loads block `id` into VRAM if missing, and locks its slot until `}`
     vkstream::SlotGuard slot{cache, id};
-    use_device_ptr(slot.ptr<float>()); // Typed 64-bit GPU pointer for your shader
+    if (slot) use_device_ptr(slot.ptr<float>()); // Typed 64-bit GPU pointer for your shader
 }
 ```
 
@@ -94,9 +108,7 @@ for (vkstream::UnitId id : access_order) {
 
 ## CMake Shader Builds
 
-Use `find_package(vkslang REQUIRED)` for installed packages. For source-tree builds, `add_subdirectory` loads the same public CMake API through `cmake/vkslang.cmake`. Internal CMake files are implementation details.
-
-`add_slang_library` registers Slang source files and creates an interface target. Link that target to an app to add the generated-header directory and build dependencies.
+Use `find_package(vkslang REQUIRED)` for installed packages or `add_subdirectory(...)` for source-tree builds; both expose the same public CMake API (`cmake/vkslang.cmake`).
 
 ```cmake
 add_slang_library(my_shaders
@@ -108,79 +120,20 @@ add_kernel(my_shaders demo_axpby)
 target_link_libraries(my_app PRIVATE vkslang::vkrt my_shaders)
 ```
 
-This creates `<build>/generated_shaders/my_shaders/demo_axpby.spv` and `demo_axpby.hpp`. The app can include `demo_axpby.hpp` and use its generated C++ types and kernel object.
+This generates `<build>/generated_shaders/my_shaders/demo_axpby.spv` and `demo_axpby.hpp`.
 
-The full `add_kernel` form is:
-
-```cmake
-add_kernel(<target> <entry>
-    [NAME <output_name>]
-    [SPECIALIZE <axis_or_items...>]
-    [COLLECTION_HEADER <filename.hpp>]
-)
-```
-
-* `NAME` sets the full output base name. It defaults to the Slang entry-point name.
-* `SPECIALIZE` sets generic parameter axes. Slang accepts type and compile-time value arguments. Each argument token is one axis; use a specialization set or `value|value` for alternatives within one axis.
-* A template kernel must provide one `SPECIALIZE` axis for each generic parameter. CMake reports a configuration error when `SPECIALIZE` is missing or incomplete.
-* A plain value becomes the output-name suffix. Use `value=>suffix` when the Slang value and file suffix should differ. For example, `SPECIALIZE "2=>2x2" "float=>f32"` generates `foo_2x2_f32.hpp` for `NAME foo`.
-* `add_specialization_set` defines a reusable, named list for one specialization axis. Reference it from `SPECIALIZE` with `@name`.
-* `COLLECTION_HEADER` creates the named header and collects the generated variants. It is optional. Multiple `add_kernel` calls can add variants to the same collection header.
+**Specializing generic Slang kernels:** `add_kernel` also supports `NAME <base>`, `SPECIALIZE <axes...>`, and `COLLECTION_HEADER <file.hpp>`. Pass one `SPECIALIZE` argument per Slang generic parameter (inline `"a|b"` or a reusable `@set` from `add_specialization_set`; use `value=>suffix` to customize filenames):
 
 ```cmake
-add_specialization_set(my_shaders
-    NAME scalar_types
-    VALUES
-        "float=>flt"
-        "double=>dbl"
-)
-add_kernel(my_shaders axpby
-    NAME axpby_scalar
-    SPECIALIZE @scalar_types
-    COLLECTION_HEADER axpby_variants.hpp
-)
-```
-
-The example generates `axpby_scalar_flt.hpp`, `axpby_scalar_dbl.hpp`, and `axpby_variants.hpp`. The collection header contains `kAxpbyVariants`. Runtime options, such as subgroup pinning, stay in C++ and are not part of the build API.
-
-For multiple generic parameters, pass one axis per `SPECIALIZE` item. The axis order must match the Slang generic parameter order. For example, given `void gemm<T, let Tile>()`:
-
-```cmake
-add_specialization_set(my_shaders
-    NAME matrix_types
-    VALUES
-        "float=>f32"
-        "double=>f64"
-)
-add_specialization_set(my_shaders
-    NAME tile_sizes
-    VALUES
-        "8=>t8"
-        "16=>t16"
-)
+add_specialization_set(my_shaders NAME matrix_types VALUES "float=>f32" "double=>f64")
 add_kernel(my_shaders gemm
     NAME gemm
-    SPECIALIZE @matrix_types @tile_sizes
-    COLLECTION_HEADER gemm_variants.hpp
+    SPECIALIZE @matrix_types "8=>t8|16=>t16"   # Cartesian product: gemm_f32_t8.hpp .. gemm_f64_t16.hpp
+    COLLECTION_HEADER gemm_variants.hpp        # Defines kGemmVariants
 )
 ```
 
-This creates the Cartesian product:
-
-```text
-gemm_f32_t8.hpp
-gemm_f32_t16.hpp
-gemm_f64_t8.hpp
-gemm_f64_t16.hpp
-```
-
-For a one-off axis, `SPECIALIZE "float=>f32|double=>f64" "8=>t8|16=>t16"` has the same meaning. `|` separates alternatives inside one generic parameter; separate arguments represent different generic parameters.
-
-Slang shader compilations run in a dedicated `vkslang_compile` CMake job pool (active with Ninja). Set `VKSLANG_MAX_BUILD_JOBS` before loading vkslang to cap concurrent `slangc` invocations:
-
-```cmake
-set(VKSLANG_MAX_BUILD_JOBS 8 CACHE STRING "Maximum concurrent Slang compile jobs")
-```
+Slang builds use the `vkslang_compile` job pool (with Ninja); cap concurrent `slangc` jobs with `set(VKSLANG_MAX_BUILD_JOBS 8 CACHE STRING "")` before loading `vkslang`.
 
 ## Requirements
 

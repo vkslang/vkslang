@@ -5,7 +5,7 @@ See [README](../README.md) for quick examples, [vkrt](vkrt.md) for the underlyin
 ## Scope
 
 `vkstream` is built for datasets and model weights that are larger than GPU VRAM: it streams chunks over PCIe, caches hot blocks in fixed VRAM slots, and splits large tensors into small chunks or 2D tiles.
-It is **not** a shader library or file/network loader — it expects byte spans or arrays already in host RAM (or `mmap`) and calls your own `vkrt` kernels on each piece.
+It is **not** a shader library or file/network loader; it expects byte spans or arrays already in host RAM (or `mmap`) and calls your own `vkrt` kernels on each piece.
 
 ## Public Types & Helpers Legend
 
@@ -20,8 +20,8 @@ Tiling helpers below take `vkrt::HostView<T, Rank>` from [vkrt](vkrt.md).
 | `SlotGuard` | [stream_cache.hpp](../include/vkstream/stream_cache.hpp) | Safety lock for one block: loads it if missing, gives `.ptr<T>()`, `.slice()`, or `.addr()`, and unlocks at `}`. |
 | `ScopedExpansion` | [stream_cache.hpp](../include/vkstream/stream_cache.hpp) | Temporarily borrows extra free VRAM for more cache slots during a heavy step, then gives that VRAM back at `}`. |
 | `CacheStats` | [stream_cache.hpp](../include/vkstream/stream_cache.hpp) | Simple counters from `cache.stats()` (`hits`, `misses`, `bytes_streamed`, `vram_bytes`, slot counts) to check cache efficiency. |
-| `chunk_size`, `for_chunks`, `stream_in`, `stream_out`, `stream_inout` | [tiled.hpp](../include/vkstream/tiled.hpp) | Picks how many outer slices fit your VRAM budget (`chunk_size`), loops chunks (`for_chunks`, also multi-GPU), or streams `in` / `out` / `inout`. |
-| `Tile2D`, `upload_tile`, `download_tile` | [tiled.hpp](../include/vkstream/tiled.hpp) | Coordinates and helpers to move rectangular 2D sub-blocks when a matrix is too wide or tall to fit in VRAM. |
+| `ChunkSlice`, `chunk_size`, `for_chunks`, `parallel_chunks`, `stream_in`, `stream_out`, `stream_inout` | [tiled.hpp](../include/vkstream/tiled.hpp) | Picks how many outer slices fit your VRAM budget (`chunk_size`), loops chunks serially (`for_chunks`) or in parallel across slots (`parallel_chunks`), or streams `in` / `out` / `inout` passing typed `ChunkSlice` views. |
+| `Tile2D`, `upload_tile`, `download_tile` | [tiled.hpp](../include/vkstream/tiled.hpp) | Coordinates (`tile.elems()`) and helpers to move rectangular 2D sub-blocks when a matrix is too wide or tall to fit in VRAM. |
 
 ## Usage Snippets
 
@@ -45,8 +45,7 @@ Building on the basic `StreamCache` + `SlotGuard` loop in [README](../README.md)
 ```cpp
 vkstream::HostStagingPool pinned;
 (void)pinned.stage(dev, units, hot_order, host_budget); // Pin hot RAM once for zero-copy DMA
-vkstream::StreamCacheConfig cfg{.policy = vkstream::EvictionPolicy::Lfu};
-cache.init(dev, units, cfg, &pinned);
+vkstream::StreamCache cache{dev, units, {.policy = vkstream::EvictionPolicy::Lfu}, &pinned};
 (void)cache.prewarm(hot_order);
 
 {
@@ -57,59 +56,44 @@ cache.init(dev, units, cfg, &pinned);
 vkstream::CacheStats st = cache.stats(); // Check st.hits, st.misses, st.bytes_streamed
 ```
 
-### 3. Tensor Chunking (`chunk_size`, `stream_in`, `stream_out`, `stream_inout`)
+### 3. Tensor Chunking (`ChunkSlice`, `chunk_size`, `stream_in`, `stream_out`, `stream_inout`)
 
-When a tensor is bigger than VRAM, process one chunk of outer slices at a time (`gpu_in` / `gpu_out` only need room for `chunk` slices). Pick `stream_in` (upload only), `stream_out` (download only), or `stream_inout` (both):
+When a tensor is bigger than VRAM, `stream_in` / `stream_out` / `stream_inout` split the outer axis to fit `vram_budget` and pass typed `ChunkSlice<T, Rank>` views (`.size()`, `.outer()`, `.beg`, implicit `BufferSlice` / `DevicePtr` / `DeviceView`) to your callback:
 
 ```cpp
-vkrt::HostView<const float, 3> in_3d{host_in.data(), total_slices, rows, cols};
-vkrt::HostView<float, 3>       out_3d{host_out.data(), total_slices, rows, cols};
-const std::uint32_t chunk = vkstream::chunk_size(in_3d, vram_budget); // Slices per chunk
-vkrt::Buffer<float> gpu_in  = dev.alloc<float>(std::size_t{chunk} * in_3d.slice_elems());
-vkrt::Buffer<float> gpu_out = dev.alloc<float>(std::size_t{chunk} * out_3d.slice_elems());
+vkrt::HostView in_3d{host_in, total_slices, rows, cols};
+vkrt::HostView out_3d{host_out, total_slices, rows, cols};
 
-(void)vkstream::stream_in(in_3d, chunk, gpu_in,
-                          [&](std::uint32_t /*beg*/, std::uint32_t num_slices) noexcept { /* accumulate */ });
-(void)vkstream::stream_out(out_3d, chunk, gpu_out,
-                           [&](std::uint32_t /*beg*/, std::uint32_t num_slices) noexcept { /* generate */ });
-(void)vkstream::stream_inout(in_3d, out_3d, chunk, gpu_in, gpu_out,
-                             [&](std::uint32_t /*beg*/, std::uint32_t num_slices) noexcept { /* in -> out */ });
+(void)vkstream::stream_in(dev, in_3d, vram_budget, [&](auto in) noexcept { /* accumulate */ });
+(void)vkstream::stream_out(dev, out_3d, vram_budget, [&](auto out) noexcept { /* generate */ });
+(void)vkstream::stream_inout(dev, in_3d, out_3d, vram_budget, [&](auto in, auto out) noexcept { /* in -> out */ });
 ```
 
 ### 4. 2D Matrix Tiles (`Tile2D`, `upload_tile`, `download_tile`)
 
-When a 2D matrix is too wide or tall for VRAM, cut out one rectangle (`Tile2D`) at a time — `upload_tile` / `download_tile` pack and unpack non-contiguous rows for you:
+When a 2D matrix is too wide or tall for VRAM, cut out one rectangle (`Tile2D`) at a time. `upload_tile` and `download_tile` pack and unpack non-contiguous rows for you (optionally pass a reusable `scratch` vector in hot loops):
 
 ```cpp
-vkrt::HostView<float, 2> host_mat{mat.data(), rows, cols};
+vkrt::HostView host_mat{mat, rows, cols};
 vkstream::Tile2D tile{.row_beg = 0, .rows = tile_r, .col_beg = 0, .cols = tile_c};
-std::vector<float> scratch; // Reused internally when tile width < matrix width
-(void)vkstream::upload_tile(gpu_tile, host_mat, tile, scratch);
+vkrt::Buffer<float> gpu_tile = dev.alloc<float>(tile);
+(void)vkstream::upload_tile(host_mat, tile, gpu_tile);
 // ... run kernel on gpu_tile ...
-(void)vkstream::download_tile(gpu_tile, host_mat, tile, scratch);
+(void)vkstream::download_tile(gpu_tile, host_mat, tile);
 ```
 
-### 5. Multi-GPU Work Sharing (`for_chunks`)
+### 5. Multi-GPU Work Sharing (`stream_inout` / `parallel_chunks`)
 
-If the machine has multiple GPUs, open one `ComputeDevice` + scratch buffers per GPU, then pass that list to `for_chunks`. Each GPU worker automatically grabs the next unfinished chunk `[beg, beg + len)` until all `total_slices` are done:
+If the machine has multiple GPUs, open one `ComputeDevice` per GPU and pass the list directly to `stream_inout` (or `stream_in` / `stream_out`). Each GPU worker automatically allocates its own chunk buffers within `vram_budget`, grabs the next `[beg, beg + len)` slice, and transfers in/out around your callback (use `parallel_chunks` directly if you need custom per-slot state):
 
 ```cpp
-struct GpuSlot {
-    vkrt::ComputeDevice dev;
-    vkrt::Buffer<float> in, out; // Per-GPU buffers sized for `chunk` slices
-};
-std::vector<GpuSlot> gpus;
+std::vector<vkrt::ComputeDevice> gpus;
 for (std::uint32_t i = 0; i < vkrt::ComputeDevice::device_count(); ++i) {
-    if (auto dev = vkrt::ComputeDevice::create(i)) {
-        gpus.push_back({std::move(dev), /* alloc in/out for `chunk` slices */});
-    }
+    if (auto dev = vkrt::ComputeDevice::create(i)) gpus.push_back(std::move(dev));
 }
 
-(void)vkstream::for_chunks(gpus, total_slices, chunk,
-                           [&](GpuSlot& gpu, std::uint32_t beg, std::uint32_t len) noexcept {
-    (void)gpu.in.upload(in_3d.slice(beg, len).as_span());
-    const vkrt::Grid grid = kMyKernel.workgroups(len * in_3d.slice_elems());
-    kMyKernel.launch(gpu.dev, grid, {.src = gpu.in}, {.dst = gpu.out});
-    return gpu.out.download(out_3d.slice(beg, len).as_span());
+(void)vkstream::stream_inout(gpus, in_3d, out_3d, vram_budget,
+                             [&](vkrt::ComputeDevice& dev, auto in, auto out) noexcept {
+    kMyKernel.launch(dev, kMyKernel.workgroups(in.size()), {.src = in}, {.dst = out});
 });
 ```

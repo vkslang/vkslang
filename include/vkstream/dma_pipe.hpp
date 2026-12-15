@@ -6,7 +6,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <ranges>
 #include <span>
+#include <type_traits>
 
 namespace vkstream {
 
@@ -49,6 +51,16 @@ public:
     [[nodiscard]] vkrt::Ticket stream_async(std::span<const std::byte> host_src,
                                             vkrt::BufferSlice dst,
                                             vkrt::Ticket wait_after = {}) noexcept;
+
+    // Streams any contiguous range of trivially copyable elements into dst.
+    template <std::ranges::contiguous_range R>
+        requires std::is_trivially_copyable_v<std::ranges::range_value_t<R>> &&
+                 (!std::is_convertible_v<const R&, std::span<const std::byte>>)
+    [[nodiscard]] vkrt::Ticket stream_async(const R& host_src,
+                                            vkrt::BufferSlice dst,
+                                            vkrt::Ticket wait_after = {}) noexcept {
+        return stream_async(std::as_bytes(std::span{host_src}), dst, wait_after);
+    }
 
     // Submits a single zero-copy DMA from a pre-staged pinned host slice into dst.
     [[nodiscard]] vkrt::Ticket copy_async(vkrt::BufferSlice pinned_src,
