@@ -47,7 +47,7 @@ vkstream::HostStagingPool pinned;
 (void)pinned.stage(dev, units, hot_order, host_budget); // Pin hot RAM once for zero-copy DMA
 vkstream::StreamCacheConfig cfg{.policy = vkstream::EvictionPolicy::Lfu};
 cache.init(dev, units, cfg, &pinned);
-cache.prewarm(hot_order);
+(void)cache.prewarm(hot_order);
 
 {
     vkstream::ScopedExpansion extra{cache, free_vram_budget, max_unit_bytes}; // Extra slots, freed at }
@@ -84,9 +84,9 @@ When a 2D matrix is too wide or tall for VRAM, cut out one rectangle (`Tile2D`) 
 vkrt::HostView<float, 2> host_mat{mat.data(), rows, cols};
 vkstream::Tile2D tile{.row_beg = 0, .rows = tile_r, .col_beg = 0, .cols = tile_c};
 std::vector<float> scratch; // Reused internally when tile width < matrix width
-(void)vkstream::upload_tile<float>(host_mat, tile, gpu_tile, scratch);
+(void)vkstream::upload_tile(gpu_tile, host_mat, tile, scratch);
 // ... run kernel on gpu_tile ...
-(void)vkstream::download_tile<float>(gpu_tile, host_mat, tile, scratch);
+(void)vkstream::download_tile(gpu_tile, host_mat, tile, scratch);
 ```
 
 ### 5. Multi-GPU Work Sharing (`for_chunks`)

@@ -14,6 +14,8 @@ inline constexpr std::size_t kDefaultPipeChunkBytes = 16ULL << 20;
 inline constexpr std::size_t kMaxSlabBytes = 1ULL << 30;
 inline constexpr std::size_t kDefaultAlignBytes = 64u;
 
+namespace detail {
+
 // Rounds value up to the next power-of-two alignment boundary.
 [[nodiscard]] constexpr std::size_t align_up(std::size_t val, std::size_t align) noexcept {
     return (val + align - 1u) & ~(align - 1u);
@@ -23,6 +25,8 @@ inline constexpr std::size_t kDefaultAlignBytes = 64u;
 [[nodiscard]] constexpr std::size_t div_ceil(std::size_t numer, std::size_t denom) noexcept {
     return (numer + denom - 1u) / denom;
 }
+
+} // namespace detail
 
 // Pipelined 2-slot Ping/Pong host-to-VRAM DMA streamer with UMA/ReBAR zero-staging fast path.
 class DmaPipe {

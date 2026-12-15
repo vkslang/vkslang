@@ -87,6 +87,14 @@ void HostStagingPool::clear() noexcept {
     _staged_bytes = 0u;
 }
 
+// Constructs and initializes the cache for unit byte spans and optional pre-staged pinned host pool.
+StreamCache::StreamCache(vkrt::ComputeDevice& dev,
+                         std::vector<std::span<const std::byte>> units,
+                         const StreamCacheConfig& cfg,
+                         const HostStagingPool* pinned) noexcept {
+    init(dev, std::move(units), cfg, pinned);
+}
+
 // Joins any in-flight prefetch worker before releasing VRAM slabs and DMA staging buffers.
 StreamCache::~StreamCache() noexcept {
     join_prefetch();

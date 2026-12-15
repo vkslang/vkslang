@@ -67,19 +67,19 @@ public:
                                     std::size_t max_slab_bytes,
                                     OnStagedFn&& on_staged) noexcept {
         clear();
-        _unit_slices.resize(units.size());
         if (!dev || host_budget_bytes == 0u || order.empty()) return 0u;
+        _unit_slices.resize(units.size());
 
         std::size_t rem_budget = host_budget_bytes;
         std::size_t idx = 0u;
         while (idx < order.size()) {
-            const std::size_t first_bytes = align_up(units[order[idx]].size(), kDefaultAlignBytes);
+            const std::size_t first_bytes = detail::align_up(units[order[idx]].size(), kDefaultAlignBytes);
             if (first_bytes > rem_budget) break;
 
             std::size_t slab_bytes = 0u;
             std::size_t end_idx = idx;
             while (end_idx < order.size()) {
-                const std::size_t add = align_up(units[order[end_idx]].size(), kDefaultAlignBytes);
+                const std::size_t add = detail::align_up(units[order[end_idx]].size(), kDefaultAlignBytes);
                 if (slab_bytes + add > rem_budget) break;
                 if (slab_bytes > 0u && slab_bytes + add > max_slab_bytes) break;
                 slab_bytes += add;
@@ -107,7 +107,7 @@ public:
                     _unit_slices[id] = slab.slice(off, blob.size());
                     on_staged(id, blob);
                 }
-                off += align_up(blob.size(), kDefaultAlignBytes);
+                off += detail::align_up(blob.size(), kDefaultAlignBytes);
             }
             if (!slab_ok) break;
             _slabs.push_back(std::move(slab));
@@ -148,6 +148,10 @@ class ScopedExpansion;
 class StreamCache final {
 public:
     StreamCache() noexcept = default;
+    StreamCache(vkrt::ComputeDevice& dev,
+                std::vector<std::span<const std::byte>> units,
+                const StreamCacheConfig& cfg = {},
+                const HostStagingPool* pinned = nullptr) noexcept;
     ~StreamCache() noexcept;
 
     StreamCache(const StreamCache&) = delete;
@@ -171,7 +175,7 @@ public:
     [[nodiscard]] bool add_slot(std::size_t slot_bytes, SlotClass cls = SlotClass::General) noexcept;
 
     // Synchronously uploads hot_ids into empty General slots (hottest first, automatically seeding LFU priority).
-    std::uint32_t prewarm(std::span<const UnitId> hot_ids) noexcept;
+    [[nodiscard]] std::uint32_t prewarm(std::span<const UnitId> hot_ids) noexcept;
 
     // Sets a deterministic cyclic prefetch schedule (used in PingPong / Dedicated-slot step mode).
     void set_schedule(std::vector<UnitId> sched) noexcept;
@@ -217,8 +221,6 @@ public:
     // Returns the BufferSlice currently holding unit id, or an empty slice if not resident.
     [[nodiscard]] vkrt::BufferSlice slot_slice(UnitId id) const noexcept;
 
-    [[nodiscard]] std::uint32_t general_slot_count() const noexcept { return _general_slot_count; }
-    [[nodiscard]] std::size_t vram_bytes() const noexcept { return _vram_bytes; }
     [[nodiscard]] CacheStats stats() const noexcept;
 
 private:

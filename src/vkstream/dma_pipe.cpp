@@ -106,7 +106,7 @@ void DmaPipe::parallel_copy(void* dst, std::span<const std::byte> src) noexcept 
     if (src.empty()) return;
 #ifdef _OPENMP
     constexpr std::size_t kParallelChunk = 2ULL << 20;
-    const std::size_t chunks = div_ceil(src.size(), kParallelChunk);
+    const std::size_t chunks = detail::div_ceil(src.size(), kParallelChunk);
     #pragma omp parallel for schedule(static) if (chunks > 1)
     for (std::size_t idx = 0; idx < chunks; ++idx) {
         const std::size_t off = idx * kParallelChunk;

@@ -5,10 +5,11 @@
 //   Shows how to work with data larger than GPU memory (VRAM) without writing
 //   manual staging buffers, cache eviction, or chunk loops.
 //
-// 3 short examples:
+// 4 short examples:
 //   1. DmaPipe:     Upload 32 MiB in chunks so CPU copies and PCIe overlap.
 //   2. StreamCache: Keep 8 blocks in RAM using only 4 VRAM slots (LRU cache).
 //   3. Tiling:      Slice a 3D tensor into chunks that fit a small VRAM budget.
+//   4. 2D Tiles:    Upload/download a strided 2D sub-rectangle and split chunks.
 // =============================================================================
 
 #include <vkstream/vkstream.hpp>
@@ -143,6 +144,54 @@ int main() {
             return 1;
         }
         std::printf("[vkstream_demo] 3. Tiling (16 slices in %u-slice chunks): OK\n", chunk);
+    }
+
+    // =========================================================================
+    // Example 4: 2D Matrix Tiles & Multi-Slot Chunking
+    // =========================================================================
+    // `upload_tile` / `download_tile` pack/unpack strided 2D rectangles without
+    // manual row copies, and `for_chunks(slots, ...)` distributes chunks across workers.
+    {
+        constexpr std::uint32_t kRows = 8u;
+        constexpr std::uint32_t kCols = 16u;
+        std::vector<float> src(std::size_t{kRows} * kCols);
+        std::vector<float> dst(std::size_t{kRows} * kCols, -1.0f);
+        for (std::size_t i = 0; i < src.size(); ++i) src[i] = static_cast<float>(i);
+
+        const vkrt::HostView<const float, 2u> src_view{src.data(), kRows, kCols};
+        const vkrt::HostView<float, 2u>       dst_view{dst.data(), kRows, kCols};
+        const vkstream::Tile2D tile{.row_beg = 2u, .rows = 4u, .col_beg = 3u, .cols = 7u};
+
+        vkrt::Buffer<float> gpu_tile = dev.alloc<float>(std::size_t{tile.rows} * tile.cols);
+        std::vector<float> scratch;
+        if (!vkstream::upload_tile(gpu_tile, src_view, tile, scratch) ||
+            !vkstream::download_tile(gpu_tile, dst_view, tile, scratch)) {
+            std::fprintf(stderr, "Example 4 (2D Tiles) transfer failed.\n");
+            return 1;
+        }
+        for (std::uint32_t r = 0u; r < tile.rows; ++r) {
+            for (std::uint32_t c = 0u; c < tile.cols; ++c) {
+                const std::size_t idx = std::size_t{tile.row_beg + r} * kCols + (tile.col_beg + c);
+                if (dst[idx] != src[idx]) {
+                    std::fprintf(stderr, "Example 4 (2D Tiles) mismatch at (%u, %u).\n", r, c);
+                    return 1;
+                }
+            }
+        }
+
+        std::array<std::uint32_t, 2> slot_counts{0u, 0u};
+        const bool chunks_ok = vkstream::for_chunks(
+            slot_counts, kRows, 2u,
+            [&](std::uint32_t& count, std::uint32_t /*beg*/, std::uint32_t len) noexcept {
+                count += len;
+                return true;
+            });
+        if (!chunks_ok || (slot_counts[0] + slot_counts[1]) != kRows) {
+            std::fprintf(stderr, "Example 4 (for_chunks) failed.\n");
+            return 1;
+        }
+        std::printf("[vkstream_demo] 4. 2D Tiles (%ux%u submatrix + for_chunks): OK\n",
+                    tile.rows, tile.cols);
     }
 
     std::printf("[vkstream_demo] OK\n");

@@ -16,13 +16,29 @@
 
 namespace vkstream {
 
-// Iterates [0, total) in chunk-sized intervals invoking fn(beg, len).
+namespace detail {
+
 template <typename Fn>
-void for_chunks(std::uint32_t total, std::uint32_t chunk, Fn&& fn) noexcept {
+[[nodiscard]] bool invoke_chunk(Fn&& fn, std::uint32_t beg, std::uint32_t len) noexcept {
+    if constexpr (std::is_same_v<std::invoke_result_t<Fn, std::uint32_t, std::uint32_t>, bool>) {
+        return fn(beg, len);
+    } else {
+        fn(beg, len);
+        return true;
+    }
+}
+
+} // namespace detail
+
+// Iterates [0, total) in chunk-sized intervals invoking fn(beg, len); stops early on false.
+template <typename Fn>
+[[nodiscard]] bool for_chunks(std::uint32_t total, std::uint32_t chunk, Fn&& fn) noexcept {
+    if (total == 0u) return true;
     assert(chunk > 0u && "for_chunks requires positive chunk size");
     for (std::uint32_t beg = 0u; beg < total; beg += chunk) {
-        fn(beg, std::min(chunk, total - beg));
+        if (!detail::invoke_chunk(fn, beg, std::min(chunk, total - beg))) return false;
     }
+    return true;
 }
 
 // Returns an aligned outer-slice chunk size bounded by vram_budget (at least min(total, align)).
@@ -45,53 +61,35 @@ template <typename T, std::size_t Rank>
     return chunk_size(view.outer(), view.slice_bytes(), vram_budget, align);
 }
 
-namespace detail {
-
-template <typename Fn>
-[[nodiscard]] bool invoke_chunk(Fn&& fn, std::uint32_t beg, std::uint32_t len) noexcept {
-    if constexpr (std::is_same_v<std::invoke_result_t<Fn, std::uint32_t, std::uint32_t>, bool>) {
-        return fn(beg, len);
-    } else {
-        fn(beg, len);
-        return true;
-    }
-}
-
-} // namespace detail
-
 // Streams Dim-0 slices of host_in in chunks of `chunk` slices through in_gpu -> compute(beg, len).
 template <typename TIn, std::size_t Rank, typename ComputeFn>
-[[nodiscard]] bool stream_in(vkrt::HostView<const TIn, Rank> host_in,
+[[nodiscard]] bool stream_in(vkrt::HostView<TIn, Rank> host_in,
                              std::uint32_t chunk,
                              vkrt::BufferSlice in_gpu,
                              ComputeFn&& compute) noexcept {
     if (host_in.empty()) return true;
-    bool ok = true;
-    for_chunks(host_in.outer(), chunk, [&](std::uint32_t beg, std::uint32_t len) noexcept {
-        if (!ok) return;
-        ok = in_gpu.upload(host_in.slice(beg, len).as_span()) && detail::invoke_chunk(compute, beg, len);
+    return for_chunks(host_in.outer(), chunk, [&](std::uint32_t beg, std::uint32_t len) noexcept {
+        return in_gpu.upload(host_in.slice(beg, len).as_span()) && detail::invoke_chunk(compute, beg, len);
     });
-    return ok;
 }
 
 // Streams Dim-0 chunks produced by compute(beg, len) -> out_gpu -> host_out (e.g. GPU generators).
 template <typename TOut, std::size_t Rank, typename ComputeFn>
+    requires (!std::is_const_v<TOut>)
 [[nodiscard]] bool stream_out(vkrt::HostView<TOut, Rank> host_out,
                               std::uint32_t chunk,
                               vkrt::BufferSlice out_gpu,
                               ComputeFn&& compute) noexcept {
     if (host_out.empty()) return true;
-    bool ok = true;
-    for_chunks(host_out.outer(), chunk, [&](std::uint32_t beg, std::uint32_t len) noexcept {
-        if (!ok) return;
-        ok = detail::invoke_chunk(compute, beg, len) && out_gpu.download(host_out.slice(beg, len).as_span());
+    return for_chunks(host_out.outer(), chunk, [&](std::uint32_t beg, std::uint32_t len) noexcept {
+        return detail::invoke_chunk(compute, beg, len) && out_gpu.download(host_out.slice(beg, len).as_span());
     });
-    return ok;
 }
 
 // Streams Dim-0 slices of host_in in chunks through in_gpu -> compute(beg, len) -> out_gpu -> host_out.
 template <typename TIn, std::size_t RankIn, typename TOut, std::size_t RankOut, typename ComputeFn>
-[[nodiscard]] bool stream_inout(vkrt::HostView<const TIn, RankIn> host_in,
+    requires (!std::is_const_v<TOut>)
+[[nodiscard]] bool stream_inout(vkrt::HostView<TIn, RankIn> host_in,
                                 vkrt::HostView<TOut, RankOut> host_out,
                                 std::uint32_t chunk,
                                 vkrt::BufferSlice in_gpu,
@@ -115,29 +113,30 @@ struct Tile2D {
 // Uploads a 2D submatrix tile to gpu (zero-copy when full width, otherwise packs via scratch).
 template <typename T>
     requires std::is_trivially_copyable_v<T>
-[[nodiscard]] bool upload_tile(vkrt::HostView<const T, 2u> host,
+[[nodiscard]] bool upload_tile(vkrt::BufferSlice gpu,
+                               vkrt::HostView<T, 2u> host,
                                Tile2D tile,
-                               vkrt::BufferSlice gpu,
-                               std::vector<T>& scratch) noexcept {
+                               std::vector<std::remove_const_t<T>>& scratch) noexcept {
     assert(tile.row_beg <= host.rows() && tile.rows <= host.rows() - tile.row_beg &&
            tile.col_beg <= host.cols() && tile.cols <= host.cols() - tile.col_beg && "upload_tile out of bounds");
     if (tile.rows == 0u || tile.cols == 0u) return true;
     if (tile.col_beg == 0u && tile.cols == host.cols()) {
         return gpu.upload(host.slice(tile.row_beg, tile.rows).as_span());
     }
+    using Elem = std::remove_const_t<T>;
     const std::size_t elems = static_cast<std::size_t>(tile.rows) * tile.cols;
     if (scratch.size() < elems) scratch.resize(elems);
     for (std::uint32_t r = 0u; r < tile.rows; ++r) {
         std::memcpy(scratch.data() + static_cast<std::size_t>(r) * tile.cols,
                     host.data + static_cast<std::size_t>(tile.row_beg + r) * host.cols() + tile.col_beg,
-                    static_cast<std::size_t>(tile.cols) * sizeof(T));
+                    static_cast<std::size_t>(tile.cols) * sizeof(Elem));
     }
-    return gpu.upload(std::span<const T>{scratch.data(), elems});
+    return gpu.upload(std::span<const Elem>{scratch.data(), elems});
 }
 
 // Downloads a packed 2D tile from gpu into host[tile] (zero-copy when full width, otherwise scatters rows).
 template <typename T>
-    requires std::is_trivially_copyable_v<T>
+    requires (!std::is_const_v<T> && std::is_trivially_copyable_v<T>)
 [[nodiscard]] bool download_tile(vkrt::BufferSlice gpu,
                                  vkrt::HostView<T, 2u> host,
                                  Tile2D tile,
@@ -173,7 +172,8 @@ template <std::ranges::random_access_range Slots, typename ChunkFn>
     std::atomic<std::uint32_t> next{0u};
     std::atomic<bool> ok{true};
 
-    auto worker = [&](auto& slot) noexcept {
+    auto worker = [&](std::size_t idx) noexcept {
+        auto&& slot = slots[idx];
         while (ok.load(std::memory_order_relaxed)) {
             const std::uint32_t beg = next.fetch_add(chunk, std::memory_order_relaxed);
             if (beg >= total) break;
@@ -188,9 +188,9 @@ template <std::ranges::random_access_range Slots, typename ChunkFn>
     std::vector<std::jthread> threads;
     if (n_slots > 1u) {
         threads.reserve(n_slots - 1u);
-        for (std::size_t i = 1u; i < n_slots; ++i) threads.emplace_back(worker, std::ref(slots[i]));
+        for (std::size_t i = 1u; i < n_slots; ++i) threads.emplace_back(worker, i);
     }
-    worker(slots[0]);
+    worker(0u);
     return ok.load(std::memory_order_relaxed);
 }
 

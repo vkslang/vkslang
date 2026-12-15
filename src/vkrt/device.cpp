@@ -8,6 +8,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -46,7 +47,8 @@ struct GlobalInstance {
             };
             instance = vk::raii::Instance{context, vk::InstanceCreateInfo{.pApplicationInfo = &app_info}};
             ok = true;
-        } catch (...) {
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "vkrt: Vulkan 1.3 instance creation failed: %s\n", e.what());
             ok = false;
         }
     }
@@ -68,7 +70,9 @@ void wait_semaphore_value(DeviceImpl& dev, vk::Semaphore sem, std::uint64_t targ
             .pValues = &target_val,
         };
         (void)dev.device.waitSemaphores(wait_info, UINT64_MAX);
-    } catch (...) {
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "vkrt: fatal waitSemaphores error: %s\n", e.what());
+        std::abort();
     }
 }
 
@@ -144,7 +148,8 @@ void init_lane(DeviceImpl& dev, LaneImpl& lane, std::uint32_t lane_id) {
                 init_lane(dev, *fresh, bit_idx + 1u);
                 dev.async_lanes[bit_idx] = std::move(fresh);
                 dev.lane_created_mask.fetch_or(bit, std::memory_order_release);
-            } catch (...) {
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "vkrt: async lane %u init failed: %s\n", bit_idx + 1u, e.what());
                 dev.lane_in_use_mask.fetch_and(~bit, std::memory_order_release);
                 return nullptr;
             }
@@ -235,24 +240,20 @@ void finish_recording(DeviceImpl& dev, LaneImpl& lane, bool single_shot, Dispatc
 
 // Resolves the on-disk Vulkan pipeline cache path for a physical device (empty if no cache dir exists).
 [[nodiscard]] std::string resolve_cache_path(const vk::PhysicalDeviceProperties& props) noexcept {
-    try {
-        std::filesystem::path dir{};
-        if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg) {
-            dir = xdg;
-        } else if (const char* local = std::getenv("LOCALAPPDATA"); local && *local) {
-            dir = local;
-        } else if (const char* home = std::getenv("HOME"); home && *home) {
-            dir = std::filesystem::path{home} / ".cache";
-        } else {
-            return {};
-        }
-        dir /= "vkrt";
-        const std::string fname = "pcache_" + std::to_string(props.vendorID) + "_" +
-                                  std::to_string(props.deviceID) + ".bin";
-        return (dir / fname).string();
-    } catch (...) {
+    std::filesystem::path dir{};
+    if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg) {
+        dir = xdg;
+    } else if (const char* local = std::getenv("LOCALAPPDATA"); local && *local) {
+        dir = local;
+    } else if (const char* home = std::getenv("HOME"); home && *home) {
+        dir = std::filesystem::path{home} / ".cache";
+    } else {
         return {};
     }
+    dir /= "vkrt";
+    const std::string fname = "pcache_" + std::to_string(props.vendorID) + "_" +
+                              std::to_string(props.deviceID) + ".bin";
+    return (dir / fname).string();
 }
 
 // Loads a Vulkan pipeline cache from disk, falling back to an empty in-memory cache on any error.
@@ -279,11 +280,13 @@ void finish_recording(DeviceImpl& dev, LaneImpl& lane, bool single_shot, Dispatc
                     .initialDataSize = blob.size(),
                     .pInitialData = blob.data(),
                 }};
-            } catch (...) {
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "vkrt: ignoring incompatible pipeline cache '%s': %s\n", path.c_str(), e.what());
             }
         }
         return vk::raii::PipelineCache{dev, vk::PipelineCacheCreateInfo{}};
-    } catch (...) {
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "vkrt: pipeline cache init failed: %s\n", e.what());
         return vk::raii::PipelineCache{nullptr};
     }
 }
@@ -308,7 +311,8 @@ void save_pipeline_cache(DeviceImpl& dev) noexcept {
             }
         }
         std::filesystem::remove(tmp, ec);
-    } catch (...) {
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "vkrt: failed to save pipeline cache '%s': %s\n", dev.cache_path.c_str(), e.what());
     }
 }
 
@@ -363,7 +367,9 @@ void save_pipeline_cache(DeviceImpl& dev) noexcept {
         dev.pipelines_dirty = true;
         slot.ready.store(true, std::memory_order_release);
         return &slot;
-    } catch (...) {
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "vkrt: pipeline compile failed for '%s': %s\n",
+                     slot.name != nullptr ? slot.name : "kernel", e.what());
         slot.compile_failed.store(true, std::memory_order_release);
         return nullptr;
     }
@@ -411,7 +417,8 @@ void save_pipeline_cache(DeviceImpl& dev) noexcept {
         lane.step.store(next_step, std::memory_order_release);
         lane.in_flight = true;
         return next_step;
-    } catch (...) {
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "vkrt: compute submit failed on lane %u: %s\n", lane.lane_id, e.what());
         return 0;
     }
 }
@@ -677,7 +684,8 @@ void copy_lane(DeviceImpl& dev, LaneImpl& lane, std::span<const TransferCopy> co
         impl->pipeline_cache = load_pipeline_cache(impl->device, impl->cache_path);
         impl->profiler = Profiler::create(*impl);
         return impl;
-    } catch (...) {
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "vkrt: device init failed: %s\n", e.what());
         return nullptr;
     }
 }
@@ -686,17 +694,13 @@ void copy_lane(DeviceImpl& dev, LaneImpl& lane, std::span<const TransferCopy> co
 
 // Ends lane's active compute command buffer, submits it, and waits on lane's timeline.
 bool submit_compute_and_wait(DeviceImpl& dev, LaneImpl& lane) noexcept {
-    try {
-        if (lane.recording_batch && submit_compute_async_impl(dev, lane) == 0) return false;
-        if (lane.in_flight) {
-            wait_semaphore_value(dev, *lane.timeline, lane.step.load(std::memory_order_acquire));
-            lane.in_flight = false;
-            if (&lane == &dev.default_lane && dev.profiler) dev.profiler->on_wait_idle(dev.device);
-        }
-        return true;
-    } catch (...) {
-        return false;
+    if (lane.recording_batch && submit_compute_async_impl(dev, lane) == 0) return false;
+    if (lane.in_flight) {
+        wait_semaphore_value(dev, *lane.timeline, lane.step.load(std::memory_order_acquire));
+        lane.in_flight = false;
+        if (&lane == &dev.default_lane && dev.profiler) dev.profiler->on_wait_idle(dev.device);
     }
+    return true;
 }
 
 // Untyped low-level dispatch hook for any compute lane (lock-free on warm pipelines).
@@ -745,7 +749,11 @@ void dispatch_raw(ComputeDevice& dev, std::uint32_t slot, const ScalarPush& push
 // Destroys the isolated Vulkan device, queues, and compiled shader pipelines.
 void ComputeDevice::DeviceDeleter::operator()(DeviceImpl* ptr) const noexcept {
     if (ptr == nullptr) return;
-    try { ptr->device.waitIdle(); } catch (...) {}
+    try {
+        ptr->device.waitIdle();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "vkrt: waitIdle on shutdown failed: %s\n", e.what());
+    }
     save_pipeline_cache(*ptr);
     ptr->default_lane.default_arena = {};
     for (ScratchArena& arena : ptr->default_lane.ring_arenas) arena = {};
@@ -765,7 +773,8 @@ std::uint32_t ComputeDevice::device_count() noexcept {
     try {
         vk::raii::PhysicalDevices phys_list{*inst};
         return static_cast<std::uint32_t>(phys_list.size());
-    } catch (...) {
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "vkrt: device_count failed: %s\n", e.what());
         return 0u;
     }
 }
@@ -778,7 +787,8 @@ DeviceKind ComputeDevice::device_kind(std::uint32_t device_index) noexcept {
         vk::raii::PhysicalDevices phys_list{*inst};
         if (device_index >= phys_list.size()) return DeviceKind::Other;
         return to_device_kind(phys_list[device_index].getProperties().deviceType);
-    } catch (...) {
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "vkrt: device_kind(%u) failed: %s\n", device_index, e.what());
         return DeviceKind::Other;
     }
 }
@@ -804,7 +814,8 @@ ComputeDevice ComputeDevice::create(std::uint32_t device_index) noexcept {
             }
         }
         return {};
-    } catch (...) {
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "vkrt: ComputeDevice::create failed: %s\n", e.what());
         return {};
     }
 }
@@ -1100,7 +1111,8 @@ Ticket ComputeDevice::transfer_async(std::span<const TransferCopy> copies, Ticke
         }
         _impl->highest_transfer_step.store(step, std::memory_order_release);
         return Ticket{Ticket::kTransferLane, step};
-    } catch (...) {
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "vkrt: transfer_async failed: %s\n", e.what());
         return {};
     }
 }

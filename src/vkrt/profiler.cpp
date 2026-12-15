@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 
 namespace vkrt {
 
@@ -53,7 +54,8 @@ std::unique_ptr<Profiler> Profiler::create(DeviceImpl& dev) noexcept {
             }
         }
         return prof;
-    } catch (...) {
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "vkrt: profiler init failed: %s\n", e.what());
         return nullptr;
     }
 }

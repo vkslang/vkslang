@@ -2,7 +2,9 @@
 #include "vulkan_state.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <exception>
 
 namespace vkrt {
 namespace {
@@ -81,7 +83,8 @@ inline constexpr std::size_t kMinStagingBytes = 4ULL << 20;
         cmd.copyBuffer(src_buf, dst_buf, region);
         lane.recording_batch = true;
         return submit_compute_and_wait(dev, lane);
-    } catch (...) {
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "vkrt: sync copy failed: %s\n", e.what());
         return false;
     }
 }
@@ -154,7 +157,12 @@ bool allocate_raw_buffer(DeviceImpl& dev, std::size_t byte_len,
         out_buf.is_coherent = static_cast<bool>(chosen_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
         out_buf.is_cached = static_cast<bool>(chosen_flags & vk::MemoryPropertyFlagBits::eHostCached);
         return true;
-    } catch (...) {
+    } catch (const vk::OutOfDeviceMemoryError&) {
+        return false;
+    } catch (const vk::OutOfHostMemoryError&) {
+        return false;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "vkrt: buffer allocation (%zu B) failed: %s\n", byte_len, e.what());
         return false;
     }
 }
