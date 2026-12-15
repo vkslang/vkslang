@@ -23,6 +23,7 @@ It is **not** a graphics engine — there are no swapchains, render passes, desc
 | `ScratchArena`, `ArenaScope`, `ArenaView<T>` | [arena.hpp](../include/vkrt/arena.hpp) | One pre-allocated GPU slab that hands out temporary arrays instantly by moving a pointer — no slow per-step Vulkan allocations. |
 | `ArenaLayout`, `SlabLayout` | [arena.hpp](../include/vkrt/arena.hpp), [slang_abi.hpp](../include/vkrt/slang_abi.hpp) | Pre-computes aligned offsets inside a `ScratchArena` (256 B) or raw workspace slab (64 B) so multiple arrays pack cleanly. |
 | `Batch`, `ScopedBatch` | [device.hpp](../include/vkrt/device.hpp) | Bundles multiple launches, copies, and fills into one GPU submission. `ScopedBatch` also resets temporary arena memory at `}`. |
+| `ScopedBatchAsync`, `Ticket` | [device.hpp](../include/vkrt/device.hpp) | Thread-safe, lock-free async batch backed by a pooled lane + 4-slot ring arena. Submits without CPU wait and returns a `Ticket` for `dev.wait(ticket)` or `batch.wait_on_gpu(ticket)`. |
 | `TransferCopy` | [device.hpp](../include/vkrt/device.hpp) | `{src, dst}` pair of `BufferSlice`s passed to `copy()` or `transfer_async()`. |
 | `Grid`, `DispatchOpts` | [kernel.hpp](../include/vkrt/kernel.hpp) | Launch thread-group counts `(x, y, z)` (`kMyKernel.workgroups(count)`) and optional barrier/profiler flags. |
 | `Kernel`, `KernelSpec` | [kernel.hpp](../include/vkrt/kernel.hpp) | Auto-generated object (`kMyKernel`) holding the compiled shader, thread-group size, and typed `launch()` (also emits `<Kernel>Args`). |
@@ -137,6 +138,26 @@ al.add(s0, bytes0); al.add(s1, bytes1);
 
 vkrt::SlabLayout sl{.base_addr = raw.addr()};
 auto mat_a = sl.tensor<float>(rows, cols); // DeviceView<float, 2> inside `raw`
+```
+
+**3e. Lock-free multi-threaded async batches (`ScopedBatchAsync` + `Ticket`) — when multiple CPU threads record concurrently:**
+Each `dev.scoped_batch_async()` acquires a pooled lane + 4-slot ring arena in ~0 ns, records `alloc`/`launch`/`copy`/`fill` lock-free, and submits asynchronously at `}` (or `.submit()`). Use `batch.wait_on_gpu(ticket)` to chain dependent batches on the GPU, and `dev.wait(ticket)` or `dev.wait_all()` before reading results on the CPU ([full demo](../examples/async_demo/demo.cpp)):
+
+```cpp
+vkrt::Ticket t1{};
+{
+    vkrt::ScopedBatchAsync batch = dev.scoped_batch_async();
+    auto tmp = batch.alloc<float>(count, 0.0f); // Lives in ring slot until GPU finishes
+    kDemoAxpby.launch(batch, grid, {.a = a, .b = b, .alpha_beta = {2.0f, 3.0f}}, {.dst = tmp});
+    batch.copy(tmp, stage1);
+    t1 = batch.submit(); // Fire-and-forget; no CPU wait
+}
+{
+    vkrt::ScopedBatchAsync batch = dev.scoped_batch_async();
+    batch.wait_on_gpu(t1); // GPU waits for t1; CPU keeps going
+    kDemoAxpby.launch(batch, grid, {.a = stage1, .b = b, .alpha_beta = {0.5f, -1.0f}}, {.dst = stage2});
+}
+dev.wait_all();
 ```
 
 ### 4. GPU-Driven Grid & Async DMA (`launch_indirect`, `alloc_host`, `TransferCopy`, `transfer_async`)

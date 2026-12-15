@@ -72,14 +72,15 @@ inline constexpr std::size_t kMinStagingBytes = 4ULL << 20;
                                      std::size_t src_off, std::size_t dst_off,
                                      std::size_t copy_len) noexcept {
     try {
-        if ((dev.recording_batch || dev.compute_in_flight) && !submit_compute_and_wait(dev)) return false;
-        vk::raii::CommandBuffer& cmd = dev.compute_cmds[dev.compute_cmd_idx];
+        LaneImpl& lane = dev.default_lane;
+        if ((lane.recording_batch || lane.in_flight) && !submit_compute_and_wait(dev, lane)) return false;
+        vk::raii::CommandBuffer& cmd = lane.cmds[lane.cmd_idx];
         cmd.reset();
         cmd.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
         const vk::BufferCopy region{.srcOffset = src_off, .dstOffset = dst_off, .size = copy_len};
         cmd.copyBuffer(src_buf, dst_buf, region);
-        dev.recording_batch = true;
-        return submit_compute_and_wait(dev);
+        lane.recording_batch = true;
+        return submit_compute_and_wait(dev, lane);
     } catch (...) {
         return false;
     }
@@ -179,10 +180,12 @@ bool BufferSlice::upload(std::span<const std::byte> src, std::size_t dst_offset)
     if (src.empty()) return true;
     if (empty() || impl->dev == nullptr || dst_offset > bytes || src.size() > bytes - dst_offset) return false;
     DeviceImpl& dev = *impl->dev;
+    std::scoped_lock lock{dev.staging_mutex};
     const std::size_t buf_offset = offset + dst_offset;
 
     if (impl->mapped_ptr != nullptr) {
-        if ((dev.recording_batch || dev.compute_in_flight) && !submit_compute_and_wait(dev)) return false;
+        LaneImpl& lane = dev.default_lane;
+        if ((lane.recording_batch || lane.in_flight) && !submit_compute_and_wait(dev, lane)) return false;
         std::memcpy(static_cast<std::byte*>(impl->mapped_ptr) + buf_offset, src.data(), src.size());
         return sync_host_cache(dev, *impl, false);
     }
@@ -200,9 +203,11 @@ bool BufferSlice::download(std::span<std::byte> dst, std::size_t src_offset) con
     if (dst.empty()) return true;
     if (empty() || impl->dev == nullptr || src_offset > bytes || dst.size() > bytes - src_offset) return false;
     DeviceImpl& dev = *impl->dev;
+    std::scoped_lock lock{dev.staging_mutex};
     const std::size_t buf_offset = offset + src_offset;
 
-    if ((dev.recording_batch || dev.compute_in_flight) && !submit_compute_and_wait(dev)) return false;
+    LaneImpl& lane = dev.default_lane;
+    if ((lane.recording_batch || lane.in_flight) && !submit_compute_and_wait(dev, lane)) return false;
 
     // Avoid direct CPU reads from write-combining (non-cached) VRAM mappings; stage through HOST_CACHED instead.
     if (impl->mapped_ptr != nullptr && impl->is_cached) {

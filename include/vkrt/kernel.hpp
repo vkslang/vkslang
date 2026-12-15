@@ -16,6 +16,8 @@
 namespace vkrt {
 
 class ComputeDevice;
+class ScopedBatchAsync;
+struct LaneImpl;
 
 // Maximum push-constant payload supported by the runtime (fits Vulkan 1.3 drivers with margin).
 inline constexpr std::uint32_t kMaxPushBytes = 160u;
@@ -178,6 +180,13 @@ struct KernelSpec {
     void launch_indirect(ComputeDevice& dev, BufferSlice indirect_slice, const Blocks&... blocks) const noexcept;
     void launch_indirect(ComputeDevice& dev, BufferSlice indirect_slice, DispatchOpts opts,
                          const Blocks&... blocks) const noexcept;
+
+    // Records this compute kernel into an async thread-local batch (lock-free recording).
+    void launch(ScopedBatchAsync& batch, Grid grid, const Blocks&... blocks) const noexcept;
+    void launch(ScopedBatchAsync& batch, Grid grid, DispatchOpts opts, const Blocks&... blocks) const noexcept;
+    void launch_indirect(ScopedBatchAsync& batch, BufferSlice indirect_slice, const Blocks&... blocks) const noexcept;
+    void launch_indirect(ScopedBatchAsync& batch, BufferSlice indirect_slice, DispatchOpts opts,
+                         const Blocks&... blocks) const noexcept;
 };
 
 // KernelSpec paired with a generated named-parameter aggregate ArgsT (exposing .tie()).
@@ -192,10 +201,18 @@ struct Kernel : KernelSpec<Blocks...> {
     void launch_indirect(ComputeDevice& dev, BufferSlice indirect_slice, const Args& args) const noexcept;
     void launch_indirect(ComputeDevice& dev, BufferSlice indirect_slice, DispatchOpts opts,
                          const Args& args) const noexcept;
+
+    void launch(ScopedBatchAsync& batch, Grid grid, const Args& args) const noexcept;
+    void launch(ScopedBatchAsync& batch, Grid grid, DispatchOpts opts, const Args& args) const noexcept;
+    void launch_indirect(ScopedBatchAsync& batch, BufferSlice indirect_slice, const Args& args) const noexcept;
+    void launch_indirect(ScopedBatchAsync& batch, BufferSlice indirect_slice, DispatchOpts opts,
+                         const Args& args) const noexcept;
 };
 
-// Untyped low-level dispatch hook implemented inside device.cpp behind the Vulkan firewall.
+// Untyped low-level dispatch hooks implemented inside device.cpp behind the Vulkan firewall.
 void dispatch_raw(ComputeDevice& dev, std::uint32_t slot, const ScalarPush& push,
                   Grid grid, BufferSlice indirect_slice, DispatchOpts opts) noexcept;
+void dispatch_raw_lane(ComputeDevice& dev, LaneImpl* lane, std::uint32_t slot, const ScalarPush& push,
+                       Grid grid, BufferSlice indirect_slice, DispatchOpts opts) noexcept;
 
 } // namespace vkrt

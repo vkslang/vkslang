@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -33,16 +34,43 @@ struct PipelineSlot {
     const char* name = nullptr;
     std::uint32_t push_bytes = 0u;
     bool pin_subgroup = true;
-    bool compile_failed = false;
+    std::atomic<bool> ready{false};
+    std::atomic<bool> compile_failed{false};
     vk::raii::ShaderModule shader{nullptr};
     vk::raii::PipelineLayout layout{nullptr};
     vk::raii::Pipeline pipeline{nullptr};
 };
 
+struct LaneWait {
+    vk::Semaphore semaphore{};
+    std::uint64_t value = 0;
+};
+
+// Per-stream compute recording state (owned by DeviceImpl::default_lane or pooled async lanes).
+struct LaneImpl {
+    static constexpr std::size_t kCmdCount = 4;
+    static constexpr std::size_t kMaxPendingWaits = 8;
+
+    std::uint32_t lane_id = 0u;
+    vk::raii::CommandPool pool{nullptr};
+    std::array<vk::raii::CommandBuffer, kCmdCount> cmds{nullptr, nullptr, nullptr, nullptr};
+    std::array<std::uint64_t, kCmdCount> cmd_step{};
+    std::array<ScratchArena, kCmdCount> ring_arenas{};
+    std::size_t cmd_idx = 0;
+    bool recording_batch = false;
+    bool in_flight = false;
+    vk::raii::Semaphore timeline{nullptr};
+    std::atomic<std::uint64_t> step{0};
+    std::array<LaneWait, kMaxPendingWaits> pending_waits{};
+    std::uint32_t pending_wait_count = 0u;
+    ScratchArena default_arena{};
+};
+
 struct DeviceImpl {
-    static constexpr std::size_t kComputeCmdCount = 4;
+    static constexpr std::size_t kComputeCmdCount = LaneImpl::kCmdCount;
     static constexpr std::size_t kTransferCmdCount = 16;
     static constexpr std::size_t kKernelLutSize = 512;
+    static constexpr std::size_t kMaxAsyncLanes = 64;
 
     std::string device_name;
     DeviceKind kind = DeviceKind::Other;
@@ -65,14 +93,15 @@ struct DeviceImpl {
     vk::raii::Queue transfer_queue{nullptr};
     bool transfer_queue_shared = false;
 
-    vk::raii::CommandPool compute_pool{nullptr};
-    std::array<vk::raii::CommandBuffer, kComputeCmdCount> compute_cmds{nullptr, nullptr, nullptr, nullptr};
-    std::array<std::uint64_t, kComputeCmdCount> compute_cmd_step{};
-    std::size_t compute_cmd_idx = 0;
-    bool recording_batch = false;
-    bool compute_in_flight = false;
-    vk::raii::Semaphore compute_timeline{nullptr};
-    std::atomic<std::uint64_t> compute_step{0};
+    std::mutex compute_queue_mutex{};
+    std::mutex pipeline_mutex{};
+    std::mutex staging_mutex{};
+    std::mutex lane_create_mutex{};
+
+    LaneImpl default_lane{};
+    std::array<std::unique_ptr<LaneImpl>, kMaxAsyncLanes> async_lanes{};
+    std::atomic<std::uint64_t> lane_in_use_mask{0};
+    std::atomic<std::uint64_t> lane_created_mask{0};
 
     vk::raii::CommandPool transfer_pool{nullptr};
     std::array<vk::raii::CommandBuffer, kTransferCmdCount> transfer_cmds{
@@ -82,17 +111,16 @@ struct DeviceImpl {
     vk::raii::Semaphore chunk_timeline{nullptr};
     std::uint64_t chunk_step = 0;
     std::atomic<std::uint64_t> highest_transfer_step{0};
-    std::uint64_t compute_wait_step = 0;
 
     BufferImpl sync_staging{};
     std::size_t sync_staging_bytes = 0;
-    ScratchArena default_arena{};
 
-    std::vector<PipelineSlot> pipelines{};
+    std::array<PipelineSlot, kKernelLutSize> pipelines{};
+    std::atomic<std::uint32_t> pipeline_count{0u};
     vk::raii::PipelineCache pipeline_cache{nullptr};
     std::string cache_path{};
     bool pipelines_dirty = false;
-    std::array<const std::uint32_t*, kKernelLutSize> lut_keys{};
+    std::array<std::atomic<const std::uint32_t*>, kKernelLutSize> lut_keys{};
     std::array<std::uint32_t, kKernelLutSize> lut_slots{};
     std::unique_ptr<Profiler> profiler{};
 };
@@ -107,7 +135,7 @@ struct DeviceImpl {
                                        std::uint64_t* out_addr = nullptr,
                                        vk::MemoryPropertyFlags avoid_props = {}) noexcept;
 
-// Ends the active compute command buffer, submits it behind any pending transfer, and waits until idle.
-[[nodiscard]] bool submit_compute_and_wait(DeviceImpl& dev) noexcept;
+// Ends the active compute command buffer on lane, submits it, and waits on lane's timeline.
+[[nodiscard]] bool submit_compute_and_wait(DeviceImpl& dev, LaneImpl& lane) noexcept;
 
 } // namespace vkrt

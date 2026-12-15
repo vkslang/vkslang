@@ -15,10 +15,22 @@
 namespace vkrt {
 
 struct DeviceImpl;
+struct LaneImpl;
 class ComputeDevice;
 
 // Default lazy scratch arena capacity (16 MiB) for vkrt::eval(dev, fn) and dev.scoped_batch().
 inline constexpr std::size_t kDefaultArenaBytes = 16ULL << 20;
+
+// Default per-slot scratch capacity (4 MiB x 4 ring slots = 16 MiB) for ScopedBatchAsync.
+inline constexpr std::size_t kDefaultAsyncArenaBytes = kDefaultArenaBytes / 4u;
+
+// Lightweight GPU timeline token returned by ScopedBatchAsync::submit() for host or GPU waits.
+struct Ticket {
+    std::uint32_t lane_id = 0u;
+    std::uint64_t step = 0u;
+
+    [[nodiscard]] constexpr explicit operator bool() const noexcept { return step != 0u; }
+};
 
 // Non-movable RAII compute batch scope (symmetrical begin/flush or explicit async submit).
 class Batch final {
@@ -88,6 +100,111 @@ enum class DeviceKind : std::uint8_t {
 struct TransferCopy {
     BufferSlice src{};
     BufferSlice dst{};
+};
+
+// Non-movable RAII async compute batch backed by a pooled thread-local command lane + 4-slot ring arena.
+// Recording (alloc/launch/fill/copy) is completely lock-free across threads; submit() / ~ScopedBatchAsync()
+// submits without blocking the CPU and returns a Ticket for optional host or GPU-side waits.
+class ScopedBatchAsync final {
+public:
+    explicit ScopedBatchAsync(ComputeDevice& dev, std::size_t min_arena_bytes = kDefaultAsyncArenaBytes) noexcept;
+    ~ScopedBatchAsync() noexcept;
+
+    ScopedBatchAsync(const ScopedBatchAsync&) = delete;
+    ScopedBatchAsync& operator=(const ScopedBatchAsync&) = delete;
+    ScopedBatchAsync(ScopedBatchAsync&&) = delete;
+    ScopedBatchAsync& operator=(ScopedBatchAsync&&) = delete;
+
+    // Allocates count uninitialized elements of T from this batch's ring-arena slot (0 ns bump).
+    template <typename T>
+        requires std::is_trivially_copyable_v<T>
+    [[nodiscard]] ArenaView<T> alloc(std::size_t count) noexcept {
+        if (count == 0u) return {};
+        const BufferSlice slice = alloc_arena_bytes(count * sizeof(T));
+        return slice.empty() ? ArenaView<T>{} : ArenaView<T>{slice, count};
+    }
+
+    // Allocates count 4-byte elements of T from this batch's ring-arena slot and fills them with init.
+    template <typename T>
+        requires (std::is_trivially_copyable_v<T> && sizeof(T) == 4u)
+    [[nodiscard]] ArenaView<T> alloc(std::size_t count, std::type_identity_t<T> init,
+                                     bool barrier_after = true) noexcept {
+        ArenaView<T> view = alloc<T>(count);
+        if (!view.empty()) fill(view.slice(), std::bit_cast<std::uint32_t>(init), barrier_after);
+        return view;
+    }
+
+    // Records a structured (0..N block) compute kernel into this async batch (lock-free).
+    template <PushStruct... Blocks>
+    void launch(const KernelSpec<Blocks...>& spec, Grid grid, DispatchOpts opts,
+                const std::type_identity_t<Blocks>&... blocks) noexcept;
+
+    template <PushStruct... Blocks>
+    void launch(const KernelSpec<Blocks...>& spec, Grid grid,
+                const std::type_identity_t<Blocks>&... blocks) noexcept {
+        launch(spec, grid, DispatchOpts{}, blocks...);
+    }
+
+    template <PushStruct... Blocks>
+    void launch_indirect(const KernelSpec<Blocks...>& spec, BufferSlice indirect_slice, DispatchOpts opts,
+                         const std::type_identity_t<Blocks>&... blocks) noexcept;
+
+    template <PushStruct... Blocks>
+    void launch_indirect(const KernelSpec<Blocks...>& spec, BufferSlice indirect_slice,
+                         const std::type_identity_t<Blocks>&... blocks) noexcept {
+        launch_indirect(spec, indirect_slice, DispatchOpts{}, blocks...);
+    }
+
+    template <typename ArgsT, PushStruct... Blocks>
+    void launch(const Kernel<ArgsT, Blocks...>& spec, Grid grid, DispatchOpts opts,
+                const std::type_identity_t<ArgsT>& args) noexcept {
+        std::apply([&](const Blocks&... blocks) noexcept { launch(spec, grid, opts, blocks...); }, args.tie());
+    }
+
+    template <typename ArgsT, PushStruct... Blocks>
+    void launch(const Kernel<ArgsT, Blocks...>& spec, Grid grid,
+                const std::type_identity_t<ArgsT>& args) noexcept {
+        launch(spec, grid, DispatchOpts{}, args);
+    }
+
+    template <typename ArgsT, PushStruct... Blocks>
+    void launch_indirect(const Kernel<ArgsT, Blocks...>& spec, BufferSlice indirect_slice, DispatchOpts opts,
+                         const std::type_identity_t<ArgsT>& args) noexcept {
+        std::apply([&](const Blocks&... blocks) noexcept { launch_indirect(spec, indirect_slice, opts, blocks...); }, args.tie());
+    }
+
+    template <typename ArgsT, PushStruct... Blocks>
+    void launch_indirect(const Kernel<ArgsT, Blocks...>& spec, BufferSlice indirect_slice,
+                         const std::type_identity_t<ArgsT>& args) noexcept {
+        launch_indirect(spec, indirect_slice, DispatchOpts{}, args);
+    }
+
+    // Fills a 4-byte-aligned GPU buffer slice with a 32-bit pattern inside this async batch.
+    void fill(BufferSlice dst, std::uint32_t pattern = 0u, bool barrier_after = true) noexcept;
+
+    // Copies bytes between two GPU buffer slices inside this async batch.
+    void copy(BufferSlice src, BufferSlice dst, bool barrier_after = true, bool barrier_before = false) noexcept;
+
+    // Copies multiple GPU buffer slice pairs inside this async batch.
+    void copy(std::span<const TransferCopy> copies, bool barrier_after = true, bool barrier_before = false) noexcept;
+
+    // Orders this batch's GPU submission behind a previously submitted Ticket without blocking the CPU.
+    void wait_on_gpu(Ticket ticket) noexcept;
+
+    // Orders this batch's GPU submission behind an async transfer timeline step without blocking the CPU.
+    void wait_transfer_on_gpu(std::uint64_t transfer_step) noexcept;
+
+    // Submits recorded commands asynchronously, returns the lane to the pool, and returns its Ticket (idempotent).
+    [[nodiscard]] Ticket submit() noexcept;
+
+private:
+    [[nodiscard]] BufferSlice alloc_arena_bytes(std::size_t byte_len) noexcept;
+
+    ComputeDevice& _dev;
+    LaneImpl* _lane = nullptr;
+    std::uint32_t _lane_id = 0u;
+    Ticket _ticket{};
+    bool _submitted = false;
 };
 
 // Standalone Vulkan 1.3 compute runtime behind a strict Vulkan header firewall.
@@ -235,6 +352,17 @@ public:
         return ScopedBatch{*this, default_arena(min_arena_bytes)};
     }
 
+    // Opens a thread-safe, lock-free async compute batch backed by a pooled lane + 4-slot ring arena.
+    [[nodiscard]] ScopedBatchAsync scoped_batch_async(std::size_t min_arena_bytes = kDefaultAsyncArenaBytes) noexcept {
+        return ScopedBatchAsync{*this, min_arena_bytes};
+    }
+
+    // Blocks the calling thread until the GPU finishes the submission identified by ticket.
+    void wait(Ticket ticket) noexcept;
+
+    // Blocks the calling thread until the default lane and all pooled async lanes have completed on the GPU.
+    void wait_all() noexcept;
+
     // Manual batch lifecycle controls (prefer RAII Batch where possible).
     void begin_batch() noexcept;
     [[nodiscard]] bool is_batching() const noexcept;
@@ -272,6 +400,8 @@ public:
     [[nodiscard]] DeviceImpl* impl() noexcept { return _impl.get(); }
 
 private:
+    friend class ScopedBatchAsync;
+
     struct DeviceDeleter {
         // Destroys the isolated Vulkan device, queues, and compiled shader pipelines.
         void operator()(DeviceImpl* ptr) const noexcept;
@@ -339,6 +469,27 @@ inline void ScopedBatch::flush() noexcept {
 }
 
 template <PushStruct... Blocks>
+inline void ScopedBatchAsync::launch(const KernelSpec<Blocks...>& spec, Grid grid, DispatchOpts opts,
+                                     const std::type_identity_t<Blocks>&... blocks) noexcept {
+    if (_lane == nullptr) return;
+    const std::uint32_t slot = _dev.resolve_kernel(spec.spirv, KernelSpec<Blocks...>::kPushBytes,
+                                                   spec.name, spec.pin_subgroup);
+    if (slot == UINT32_MAX) return;
+    dispatch_raw_lane(_dev, _lane, slot, ScalarPush::pack<Blocks...>(blocks...), grid, BufferSlice{}, opts);
+}
+
+template <PushStruct... Blocks>
+inline void ScopedBatchAsync::launch_indirect(const KernelSpec<Blocks...>& spec, BufferSlice indirect_slice,
+                                              DispatchOpts opts,
+                                              const std::type_identity_t<Blocks>&... blocks) noexcept {
+    if (_lane == nullptr || indirect_slice.empty()) return;
+    const std::uint32_t slot = _dev.resolve_kernel(spec.spirv, KernelSpec<Blocks...>::kPushBytes,
+                                                   spec.name, spec.pin_subgroup);
+    if (slot == UINT32_MAX) return;
+    dispatch_raw_lane(_dev, _lane, slot, ScalarPush::pack<Blocks...>(blocks...), Grid{1u, 1u, 1u}, indirect_slice, opts);
+}
+
+template <PushStruct... Blocks>
 inline void KernelSpec<Blocks...>::launch(ComputeDevice& dev, Grid grid, const Blocks&... blocks) const noexcept {
     dev.launch(*this, grid, blocks...);
 }
@@ -359,6 +510,29 @@ template <PushStruct... Blocks>
 inline void KernelSpec<Blocks...>::launch_indirect(ComputeDevice& dev, BufferSlice indirect_slice, DispatchOpts opts,
                                                    const Blocks&... blocks) const noexcept {
     dev.launch_indirect(*this, indirect_slice, opts, blocks...);
+}
+
+template <PushStruct... Blocks>
+inline void KernelSpec<Blocks...>::launch(ScopedBatchAsync& batch, Grid grid, const Blocks&... blocks) const noexcept {
+    batch.launch(*this, grid, blocks...);
+}
+
+template <PushStruct... Blocks>
+inline void KernelSpec<Blocks...>::launch(ScopedBatchAsync& batch, Grid grid, DispatchOpts opts,
+                                          const Blocks&... blocks) const noexcept {
+    batch.launch(*this, grid, opts, blocks...);
+}
+
+template <PushStruct... Blocks>
+inline void KernelSpec<Blocks...>::launch_indirect(ScopedBatchAsync& batch, BufferSlice indirect_slice,
+                                                   const Blocks&... blocks) const noexcept {
+    batch.launch_indirect(*this, indirect_slice, blocks...);
+}
+
+template <PushStruct... Blocks>
+inline void KernelSpec<Blocks...>::launch_indirect(ScopedBatchAsync& batch, BufferSlice indirect_slice,
+                                                   DispatchOpts opts, const Blocks&... blocks) const noexcept {
+    batch.launch_indirect(*this, indirect_slice, opts, blocks...);
 }
 
 template <typename ArgsT, PushStruct... Blocks>
@@ -382,6 +556,29 @@ template <typename ArgsT, PushStruct... Blocks>
 inline void Kernel<ArgsT, Blocks...>::launch_indirect(ComputeDevice& dev, BufferSlice indirect_slice, DispatchOpts opts,
                                                       const Args& args) const noexcept {
     dev.launch_indirect(*this, indirect_slice, opts, args);
+}
+
+template <typename ArgsT, PushStruct... Blocks>
+inline void Kernel<ArgsT, Blocks...>::launch(ScopedBatchAsync& batch, Grid grid, const Args& args) const noexcept {
+    batch.launch(*this, grid, args);
+}
+
+template <typename ArgsT, PushStruct... Blocks>
+inline void Kernel<ArgsT, Blocks...>::launch(ScopedBatchAsync& batch, Grid grid, DispatchOpts opts,
+                                             const Args& args) const noexcept {
+    batch.launch(*this, grid, opts, args);
+}
+
+template <typename ArgsT, PushStruct... Blocks>
+inline void Kernel<ArgsT, Blocks...>::launch_indirect(ScopedBatchAsync& batch, BufferSlice indirect_slice,
+                                                      const Args& args) const noexcept {
+    batch.launch_indirect(*this, indirect_slice, args);
+}
+
+template <typename ArgsT, PushStruct... Blocks>
+inline void Kernel<ArgsT, Blocks...>::launch_indirect(ScopedBatchAsync& batch, BufferSlice indirect_slice,
+                                                      DispatchOpts opts, const Args& args) const noexcept {
+    batch.launch_indirect(*this, indirect_slice, opts, args);
 }
 
 } // namespace vkrt

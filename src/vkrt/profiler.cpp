@@ -29,7 +29,7 @@ std::unique_ptr<Profiler> Profiler::create(DeviceImpl& dev) noexcept {
         BufferImpl dst{};
         if (allocate_raw_buffer(dev, kProbeBytes, usage, vk::MemoryPropertyFlagBits::eDeviceLocal, {}, false, src) &&
             allocate_raw_buffer(dev, kProbeBytes, usage, vk::MemoryPropertyFlagBits::eDeviceLocal, {}, false, dst)) {
-            vk::raii::CommandBuffer& cmd = dev.compute_cmds[dev.compute_cmd_idx];
+            vk::raii::CommandBuffer& cmd = dev.default_lane.cmds[dev.default_lane.cmd_idx];
             const vk::BufferCopy region{.srcOffset = 0, .dstOffset = 0, .size = kProbeBytes};
             cmd.reset();
             cmd.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
