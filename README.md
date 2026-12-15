@@ -11,7 +11,7 @@
 ## What `vkslang` Does
 
 * **Portable GPU compute:** Run fast compute shaders on NVIDIA, AMD, and Intel Vulkan 1.3 GPUs (ML inference, linear algebra, simulations, signal processing) without CUDA/HIP lock-in.
-* **Compile-time ABI contract:** Write `0..N` `uniform` structs in Slang (up to 160 bytes). At build time, `spv_header_gen` reads the compiled SPIR-V and generates matching C++23 structs (`<Struct>_t`), a `<Kernel>Args` struct, `offsetof`/`kPushBytes` assertions, and a ready-to-use `Kernel` object (`kKernel.launch(dev, grid, args)`).
+* **Compile-time ABI contract:** Write `0..N` `uniform` structs in Slang (up to 256 bytes, checked against the GPU's `maxPushConstantsSize` at runtime). At build time, `spv_header_gen` reads the compiled SPIR-V and generates matching C++23 structs (`<Struct>_t`), a `<Kernel>Args` struct, `offsetof`/`kPushBytes` assertions, and a ready-to-use `Kernel` object (`kKernel.launch(dev, grid, args)`).
 * **Zero descriptor boilerplate:** Uses 64-bit GPU pointers (Buffer Device Address) and push constants directly, `ScratchArena` for instant temporary GPU memory, and `Batch` to submit many dispatches at once.
 * **Data larger than VRAM:** `vkstream` adds background CPU-to-GPU streaming, automatic VRAM caching (LRU / PingPong / LFU), tensor tiling, and multi-GPU work sharing.
 

@@ -19,8 +19,8 @@ class ComputeDevice;
 class ScopedBatchAsync;
 struct LaneImpl;
 
-// Maximum push-constant payload supported by the runtime (fits Vulkan 1.3 drivers with margin).
-inline constexpr std::uint32_t kMaxPushBytes = 160u;
+// Maximum push-constant payload supported by the runtime (validated against GPU maxPushConstantsSize at runtime).
+inline constexpr std::uint32_t kMaxPushBytes = 256u;
 
 // Constrains kernel uniform arguments to 32-bit+ trivially copyable scalar-layout types.
 template <typename T>
@@ -132,7 +132,7 @@ struct ScalarPush {
     template <PushArg... Args>
     [[nodiscard]] static ScalarPush pack(const Args&... args) noexcept {
         constexpr std::uint32_t kTotal = push_layout_bytes<Args...>();
-        static_assert(kTotal <= kMaxPushBytes, "Push constants exceed kMaxPushBytes (160 B)");
+        static_assert(kTotal <= kMaxPushBytes, "Push constants exceed kMaxPushBytes (256 B)");
         ScalarPush out{};
         out.size = kTotal;
         if constexpr (sizeof...(Args) > 0u) {
@@ -146,13 +146,13 @@ struct ScalarPush {
     }
 };
 
-// Compile-time kernel descriptor supporting 0..N structured push-constant blocks (<= 160 B total).
+// Compile-time kernel descriptor supporting 0..N structured push-constant blocks (<= 256 B total).
 template <PushStruct... Blocks>
 struct KernelSpec {
     static constexpr std::size_t kArity = sizeof...(Blocks);
     static constexpr std::uint32_t kPushBytes = push_layout_bytes<Blocks...>();
     static constexpr std::array<std::uint32_t, sizeof...(Blocks)> kOffsets = push_offsets<Blocks...>();
-    static_assert(kPushBytes <= kMaxPushBytes, "KernelSpec push constants exceed kMaxPushBytes (160 B)");
+    static_assert(kPushBytes <= kMaxPushBytes, "KernelSpec push constants exceed kMaxPushBytes (256 B)");
 
     using ArgsTuple = std::tuple<Blocks...>;
     template <std::size_t I>

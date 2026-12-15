@@ -22,7 +22,7 @@ public struct DeviceView<T, let Rank : int = 1> {
 // Struct rules (checked at build time by `spv_header_gen` and C++ `PushArg`):
 //   1. Fields must be >= 32 bits (`float`, `uint`, `int`, `T*`, `float2`, `DeviceView<T, Rank>`).
 //      Do not use `bool` or 16-bit types (use `uint` flags instead).
-//   2. Combined size of all `uniform` structs must be <= 160 bytes (`vkrt::kMaxPushBytes`).
+//   2. Combined size of all `uniform` structs must be <= 256 bytes (`vkrt::kMaxPushBytes`, checked against GPU limit at runtime).
 //   3. `In` = read-only vs. `Out` = writable is a convention checked on CPU by `stager`.
 public struct DemoAxpbyIn {
     public float* a;
@@ -37,7 +37,7 @@ public struct DemoAxpbyOut {
 
 // Compute entry point (256 threads run this in parallel per workgroup).
 // Entry-point contract (checked at build time):
-//   - Pass 0..N `uniform` structs (<= 160 B total); loose scalar uniforms fail the build.
+//   - Pass 0..N `uniform` structs (<= 256 B total); loose scalar uniforms fail the build.
 //   - `spv_header_gen` emits `<Struct>_t` aliases and `<Name>Args` for named-parameter launches.
 //   - Register this function in CMake with `add_kernel(<lib> demo_axpby)`.
 [shader("compute")][numthreads(256, 1, 1)]

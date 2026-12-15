@@ -40,7 +40,7 @@ inline constexpr std::uint32_t kStorageFunction          = 7u;
 inline constexpr std::uint32_t kStoragePushConstant      = 9u;
 inline constexpr std::uint32_t kStoragePhysStorageBuffer = 5349u;
 inline constexpr std::uint32_t kDecorationOffset         = 35u;
-inline constexpr std::uint32_t kMaxPushBytes             = 160u;
+inline constexpr std::uint32_t kMaxPushBytes             = 256u;
 inline constexpr std::uint32_t kMaxFunctionArrayElems    = 64u;
 inline constexpr std::size_t   kWordsPerOutputLine       = 8u;
 

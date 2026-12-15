@@ -227,6 +227,7 @@ public:
     [[nodiscard]] bool is_discrete() const noexcept { return kind() == DeviceKind::Discrete; }
     [[nodiscard]] std::uint32_t subgroup_size() const noexcept;
     [[nodiscard]] std::uint32_t max_shared_mem() const noexcept;
+    [[nodiscard]] std::uint32_t max_push_bytes() const noexcept;
     [[nodiscard]] bool has_coopmat() const noexcept;
     [[nodiscard]] bool has_coopmat_fp32() const noexcept;
     [[nodiscard]] bool has_memory_budget() const noexcept;

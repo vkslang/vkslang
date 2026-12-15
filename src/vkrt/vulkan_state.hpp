@@ -80,6 +80,7 @@ struct DeviceImpl {
     bool has_coopmat_fp32 = false;
     std::uint32_t subgroup_size = 32u;
     std::uint32_t max_shared_mem = 0u;
+    std::uint32_t max_push_bytes = 128u;
     std::size_t usable_vram_bytes = 0;
     std::size_t free_host_bytes = 0;
 

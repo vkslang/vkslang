@@ -311,11 +311,19 @@ void save_pipeline_cache(DeviceImpl& dev) noexcept {
     if (slot.compile_failed.load(std::memory_order_relaxed)) return nullptr;
 
     try {
+        const std::uint32_t aligned_bytes = (slot.push_bytes + 3u) & ~3u;
+        if (aligned_bytes > dev.max_push_bytes) {
+            std::fprintf(stderr,
+                         "vkrt: kernel '%s' requires %u B push constants, but GPU '%s' only supports %u B\n",
+                         slot.name != nullptr ? slot.name : "kernel",
+                         aligned_bytes, dev.device_name.c_str(), dev.max_push_bytes);
+            slot.compile_failed.store(true, std::memory_order_release);
+            return nullptr;
+        }
         slot.shader = vk::raii::ShaderModule{
             dev.device,
             {.codeSize = slot.spirv.size_bytes(), .pCode = slot.spirv.data()},
         };
-        const std::uint32_t aligned_bytes = (slot.push_bytes + 3u) & ~3u;
         const vk::PushConstantRange pc_range{
             .stageFlags = vk::ShaderStageFlagBits::eCompute,
             .offset = 0,
@@ -574,6 +582,7 @@ void submit_transfer_batch(DeviceImpl& dev, std::span<const TransferCopy> copies
         impl->kind = to_device_kind(props.deviceType);
         impl->subgroup_size = supports_sg(32u) ? 32u : 64u;
         impl->max_shared_mem = props.limits.maxComputeSharedMemorySize;
+        impl->max_push_bytes = props.limits.maxPushConstantsSize;
         impl->mem_props = phys.getMemoryProperties();
         impl->compute_family = compute_fam;
         impl->transfer_family = transfer_fam;
@@ -859,6 +868,11 @@ std::uint32_t ComputeDevice::subgroup_size() const noexcept {
 // Returns the maximum compute shared memory size in bytes.
 std::uint32_t ComputeDevice::max_shared_mem() const noexcept {
     return _impl ? _impl->max_shared_mem : 0u;
+}
+
+// Returns the GPU driver's maximum push-constant payload size in bytes.
+std::uint32_t ComputeDevice::max_push_bytes() const noexcept {
+    return _impl ? _impl->max_push_bytes : 0u;
 }
 
 // Returns true when 16x16x16 FP16->FP16 cooperative matrix ops are supported.
